@@ -46,6 +46,36 @@ export function refractiveIndex(material, lambdaNm) {
   return n;
 }
 
+/**
+ * Absorption coefficient (1/mm, for power) at a vacuum wavelength: from the internal-transmittance table when there is
+ * one (α is interpolated linearly in wavelength and held constant beyond the ends), else from k as 4πk/λ, else 0.
+ * Only the 3D tracer uses it. Fresnel reflection still uses the real index, which is accurate while k is small.
+ */
+export function absorptionPerMm(material, lambdaNm) {
+  const label = material?.name || material?.id || "material";
+  const table = material?.internalTransmittance;
+  const points = Array.isArray(table?.points) ? table.points : [];
+  if (points.length) {
+    const thickness = Number(table.thicknessMm);
+    if (!(thickness > 0)) throw new Error(`Material ${label}: internal transmittance needs the sample thickness (mm).`);
+    const sorted = points.map(p => [Number(p?.[0]), Number(p?.[1])]).sort((a, b) => a[0] - b[0]);
+    if (sorted.some(([l, t]) => !(l > 0) || !(t > 0) || t > 1)) throw new Error(`Material ${label}: internal transmittance values must be above 0 and at most 1.`);
+    const alpha = sorted.map(([, t]) => -Math.log(t) / thickness);
+    if (lambdaNm <= sorted[0][0]) return alpha[0];
+    for (let i = 1; i < sorted.length; i++) {
+      const [l0] = sorted[i - 1], [l1] = sorted[i];
+      if (lambdaNm <= l1) return l1 > l0 ? alpha[i - 1] + (alpha[i] - alpha[i - 1]) * (lambdaNm - l0) / (l1 - l0) : alpha[i];
+    }
+    return alpha.at(-1);
+  }
+  const k = material?.k === undefined || material?.k === null || material?.k === "" ? 0 : Number(material.k);
+  if (!finite(k) || k < 0) throw new Error(`Material ${label}: the extinction coefficient k must be 0 or positive.`);
+  return 4 * Math.PI * k / (lambdaNm * 1e-6);
+}
+
+/** True when a material can absorb at some wavelength. */
+export const absorbs = material => Number(material?.k) > 0 || (Array.isArray(material?.internalTransmittance?.points) && material.internalTransmittance.points.length > 0);
+
 /** nF, nd, nC and the Abbe number νd = (nd − 1)/(nF − nC); abbeVd is null for a non-dispersive material. */
 export function abbeData(material) {
   const nF = refractiveIndex(material, LINES.F), nd = refractiveIndex(material, LINES.d), nC = refractiveIndex(material, LINES.C);

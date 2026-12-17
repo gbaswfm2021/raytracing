@@ -58,6 +58,29 @@ async function loadJson(url, what) {
 }
 const loadTemplate = () => loadJson(templateUrl, "project template");
 
+/**
+ * Sensible references for an item just added to a 3D model, so it traces at once: a solid gets the first material
+ * that is not the ambient medium; an irradiance map gets the newest plate that has no map yet.
+ */
+export function withDefaultReferences(item, document) {
+  const model = document?.model || {}, list = key => (Array.isArray(model[key]) ? model[key] : []);
+  if (item?.material === "") {
+    const glass = list("materials").find(m => m?.id && m.id !== model.settings?.ambientMaterial);
+    if (glass) item = { ...item, material: glass.id };
+  }
+  if (item?.kind === "dish" || (item?.kind === "cpc" && !item.cpc?.filled)) {                     // thin walls: a mirror of the project
+    const mirror = item.surfaceProperty === "" && list("surfaceProperties").find(p => p?.kind === "mirror" && p.id);
+    if (mirror) item = { ...item, surfaceProperty: mirror.id };
+  }
+  if (item?.kind === "irradiance" && item.object === "") {
+    const plates = list("objects").filter(o => o?.kind === "plate" && o.id).reverse();
+    const mapped = new Set(list("analyses").map(a => a?.object));
+    const plate = plates.find(o => !mapped.has(o.id)) || plates[0];
+    if (plate) return { ...item, object: plate.id };
+  }
+  return item;
+}
+
 /** 3D non-sequential projects use raytracing3d.schema.json and the 3D editor integration (js/app3d.js). */
 const is3dModel = document => String(document?.modelFormat || "").startsWith("raytrace3d-model/");
 
@@ -99,11 +122,12 @@ export async function createApplicationPackage({ model, modelLocation } = {}) {
   };
 
   // Editor integration: 2D (live preview + native solver panel) or 3D (WebGL view + worker trace + results panel).
-  let renderPreview, mountEditorPanels;
+  let renderPreview, mountEditorPanels, actions = base.actions;
   if (is3dModel(model)) {
-    const app3d = createApp3D();
+    const app3d = createApp3D({ saved: model.raytraceResult });
+    actions = (services, bindings) => { app3d.connect(services); return base.actions(services, bindings); };
     renderPreview = args => app3d.renderPreview(args);
-    mountEditorPanels = ({ settingsView }) => app3d.mountPanel(applyRaytraceLayout(settingsView, "Illumination results"));
+    mountEditorPanels = ({ settingsView }) => app3d.mountPanel(applyRaytraceLayout(settingsView, "Illumination results"), settingsView);
   } else {
     let lastPreviewArgs = null, latestModel = null, nativeResult = null, nativeResultKey = null;
     const modelKey = document => JSON.stringify(document?.model ?? null);
@@ -142,10 +166,16 @@ export async function createApplicationPackage({ model, modelLocation } = {}) {
     editorFactories: itemFactories,
     treeActionCatalogs: () => ({ catalogs }),
     treeActionPlans(context) {
-      return createSchemaTreeActionPlans({ ...context, descriptor: base.modelSchema["x-fullmeta-ui-tree"], itemFactories });
+      const plans = createSchemaTreeActionPlans({ ...context, descriptor: base.modelSchema["x-fullmeta-ui-tree"], itemFactories });
+      if (!is3dModel(context?.model)) return plans;
+      return { ...plans, insertionForAction(action, target) {
+        const insertion = plans.insertionForAction(action, target);
+        return insertion?.item ? { ...insertion, item: withDefaultReferences(insertion.item, context.model) } : insertion;
+      } };
     },
     renderPreview,
     mountEditorPanels,
+    actions,
     launcher: {
       name: "Ray Tracing",
       description: "2D lens design with dispersion, and 3D non-sequential ray tracing.",

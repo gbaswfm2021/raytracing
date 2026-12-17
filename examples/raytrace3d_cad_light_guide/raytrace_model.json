@@ -1,0 +1,138 @@
+{
+  "application": "raytracing",
+  "modelFormat": "raytrace3d-model/1",
+  "x-fullmeta-schema": "../../applications/raytracing/raytracing3d.schema.json",
+  "metadata": {
+    "id": "raytrace3d_cad_light_guide",
+    "name": "LED with a light guide from CAD",
+    "description": "A hexagonal taper imported from an OBJ file turns an LED's wide light into a narrower beam. Select the light guide to see its eight surfaces and give each its own property. Compare the far field with and without it."
+  },
+  "model": {
+    "materials": [
+      {
+        "id": "air",
+        "name": "Air (n = 1, glass-catalogue convention)",
+        "formula": "constant",
+        "n": 1.0
+      },
+      {
+        "id": "acrylic",
+        "name": "Acrylic (n = 1.49, no dispersion)",
+        "formula": "constant",
+        "n": 1.49,
+        "reference": "Typical value near 590 nm. Replace it with data for your own material."
+      }
+    ],
+    "wavelengths": [
+      {
+        "id": "d",
+        "label": "d",
+        "lambdaNm": 587.5618,
+        "weight": 1
+      }
+    ],
+    "surfaceProperties": [],
+    "objects": [
+      {
+        "id": "guide",
+        "name": "Light guide",
+        "kind": "mesh",
+        "position": [
+          0,
+          0,
+          0
+        ],
+        "rotationDeg": [
+          0,
+          0,
+          0
+        ],
+        "material": "acrylic",
+        "surfaceProperty": "",
+        "mesh": {
+          "meshId": "hexagonal-taper",
+          "scale": 1,
+          "edgeAngleDeg": 20,
+          "smooth": true
+        }
+      }
+    ],
+    "sources": [
+      {
+        "id": "led",
+        "name": "LED",
+        "kind": "area",
+        "position": [
+          0,
+          0,
+          -0.1
+        ],
+        "direction": [
+          0,
+          0,
+          1
+        ],
+        "powerW": 1,
+        "rayCount": 50000,
+        "area": {
+          "shape": "circle",
+          "diameter": 4,
+          "width": 4,
+          "height": 4,
+          "coneHalfAngleDeg": 90
+        }
+      }
+    ],
+    "analyses": [
+      {
+        "id": "far",
+        "name": "Far field",
+        "kind": "intensity",
+        "intensity": {
+          "axis": [
+            0,
+            0,
+            1
+          ],
+          "thetaMaxDeg": 90,
+          "bins": [
+            60,
+            24
+          ]
+        }
+      },
+      {
+        "id": "exit",
+        "name": "Light at the exit",
+        "kind": "irradiance",
+        "object": "guide",
+        "face": "face 7",
+        "pixels": [
+          64,
+          64
+        ]
+      }
+    ],
+    "settings": {
+      "ambientMaterial": "air",
+      "rayHandling": "split",
+      "fluxThreshold": 0.0001,
+      "maxIntersections": 200,
+      "randomSeed": 1,
+      "displayRays": 80,
+      "previewRayCap": 2000,
+      "targetErrorPercent": 0,
+      "maxRounds": 100
+    }
+  },
+  "raytraceMeshes": {
+    "hexagonal-taper": {
+      "format": "raytrace-mesh/1",
+      "name": "hexagonal taper.obj",
+      "vertices": 12,
+      "triangles": 20,
+      "points": "AADAP+FGJsAAAAAAAADAv+FGJsAAAAAAAABAwAAAAAAAAAAAAADAv+FGJkAAAAAAAADAP+FGJkAAAAAAAABAQAAAAAAAAAAAAACgQAAAAAAAACBCAAAgQGaQikAAACBCAAAgwGaQikAAACBCAACgwAAAAAAAACBCAAAgwGaQisAAACBCAAAgQGaQisAAACBC",
+      "indices": "AAAAAAEAAAACAAAAAAAAAAIAAAADAAAAAAAAAAMAAAAEAAAAAAAAAAQAAAAFAAAABgAAAAcAAAAIAAAABgAAAAgAAAAJAAAABgAAAAkAAAAKAAAABgAAAAoAAAALAAAABQAAAAQAAAAHAAAABQAAAAcAAAAGAAAABAAAAAMAAAAIAAAABAAAAAgAAAAHAAAAAwAAAAIAAAAJAAAAAwAAAAkAAAAIAAAAAgAAAAEAAAAKAAAAAgAAAAoAAAAJAAAAAQAAAAAAAAALAAAAAQAAAAsAAAAKAAAAAAAAAAUAAAAGAAAAAAAAAAYAAAALAAAA"
+    }
+  }
+}

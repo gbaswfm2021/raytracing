@@ -1,8 +1,11 @@
 // Stage 2 (phase 3a) acceptance checks for the 3D non-sequential engine (run by tests/run.html).
-import { refractiveIndex } from "../js/materials.js";
+import { absorptionPerMm, refractiveIndex } from "../js/materials.js";
 import { traceModel } from "../js/trace2d.js";
-import { compileScene, compileSpectrum, createRng, followRay, fresnelReflectance, pickObject, planckRelative, traceScene } from "../js/trace3d.js";
+import { compileScene, compileSpectrum, createRng, followRay, fresnelReflectance, pickObject, planckRelative, tessellateScene, traceScene } from "../js/trace3d.js";
+import { fluxReportCsv, intensityCsv, irradianceCsv, safeFileName } from "../js/export3d.js";
 import { cieXYZ, xyzToLinearSrgb } from "../js/spectra.js";
+import { modelKey, packResult, unpackResult } from "../js/saved-result.js";
+import { guideSteps } from "../js/guide3d.js";
 
 const base = new URL("../", import.meta.url);
 const getJson = async path => {
@@ -258,6 +261,122 @@ export async function runChecks3d(check) {
     // (headless virtual time freezes the clock, so throughput is measured in tests/perf.html instead)
     check("large run: 100 000 rays × 3 λ completes", r.totals.raysTraced === 300000 && Math.abs(r.totals.emittedW - 1) < 1e-9,
       { seconds, raysPerSecond: Math.round(r.totals.raysTraced / seconds), segmentsPerSecond: Math.round(r.totals.segments / seconds), progressReports: reports });
+  }
+
+  // 14b. Unfinished items (no material / no object) are left out with a warning; everything else traces unchanged.
+  {
+    const model = clone(splitter), before = traceScene(splitter, { rayCountCap: 500 });
+    model.model.objects.push({ id: "new", name: "New lens", kind: "lens", position: [0, 0, 0], rotationDeg: [0, 0, 0], material: "", lens: { radius1: 50, radius2: -50, thickness: 5, diameter: 25 } },
+      { id: "gone", name: "Old glass", kind: "sphere", position: [0, 0, 0], material: "deleted", sphere: { diameter: 5 } });
+    model.model.analyses.push({ id: "m", name: "New map", kind: "irradiance", object: "", face: "front", pixels: [8, 8] });
+    const after = traceScene(model, { rayCountCap: 500 });
+    check("unfinished objects and maps do not stop the trace", JSON.stringify(after.analyses) === JSON.stringify(before.analyses)
+      && ["New lens", "Old glass", "New map"].every(n => after.warnings.filter(w => w.includes(n)).length === 1)
+      && tessellateScene(compileScene(model)).some(m => m.objectId === "new" && m.skipped), { warnings: after.warnings });
+  }
+
+  // 14c. CSV export: totals and map values survive a round trip; user text cannot become a formula or break a row.
+  {
+    const model = clone(splitter);
+    model.model.objects[0].name = "=1+1, \"x\"";
+    const r = traceScene(model, { rayCountCap: 500 }), a = r.analyses[0];
+    const flux = fluxReportCsv(r).split("\r\n"), map = irradianceCsv(a, r).split("\r\n");
+    const head = map.findIndex(l => l.startsWith("v (mm)")), rows = map.slice(head + 1).filter(Boolean).map(l => l.split(",").slice(1).map(Number));
+    const area = (a.extentMm[1] - a.extentMm[0]) * (a.extentMm[3] - a.extentMm[2]) / (a.pixels[0] * a.pixels[1]);
+    const total = rows.flat().reduce((x, y) => x + y, 0) * area;
+    check("CSV export", flux.includes(`Emitted,${r.totals.emittedW}`) && flux.some(l => l.startsWith(`"'=1+1, ""x""",`)) && flux[0].includes("live preview")
+      && rows.length === a.pixels[1] && rows.every(x => x.length === a.pixels[0]) && Math.abs(total - a.totalW) < 1e-9
+      && safeFileName("../a b:c") === "a_b_c", { total, expected: a.totalW, row: flux.find(l => l.includes("1+1")), name: safeFileName("../a b:c") });
+  }
+
+  // 14d. Absorbing slab at normal incidence, all internal reflections: T = (1−R)²τ/(1−R²τ²), R = r + r(1−r)²τ²/(1−r²τ²).
+  const slab = material => ({ model: {
+    materials: [{ id: "air", name: "n = 1", formula: "constant", n: 1 }, { id: "g", name: "Glass", formula: "constant", n: 1.5, ...material }],
+    wavelengths: [{ id: "w", label: "w", lambdaNm: 500, weight: 1 }],
+    objects: [{ id: "s", name: "Slab", kind: "block", position: [0, 0, 0], material: "g", block: { size: [100, 100, 10] } },
+      { id: "t", name: "T", kind: "plate", position: [0, 0, 20], plate: { shape: "rectangle", width: 50, height: 50 } },
+      { id: "r", name: "R", kind: "plate", position: [0, 0, -30], plate: { shape: "rectangle", width: 50, height: 50 } }],
+    sources: [{ id: "b", name: "Beam", kind: "grid", position: [0, 0, -20], direction: [0, 0, 1], powerW: 1, rayCount: 50, grid: { shape: "circle", diameter: 1, sampling: "random" } }],
+    analyses: [], settings: { ambientMaterial: "air", fluxThreshold: 1e-14, maxIntersections: 500 } } });
+  {
+    const k = 0.05 * 500e-6 / (4 * Math.PI);                                  // α = 0.05 /mm
+    const r = 0.04, tau = Math.exp(-0.5), T = (1 - r) ** 2 * tau / (1 - r * r * tau * tau), Rf = r + r * (1 - r) ** 2 * tau * tau / (1 - r * r * tau * tau);
+    const viaK = traceScene(slab({ k })), viaTable = traceScene(slab({ internalTransmittance: { thicknessMm: 10, points: [[400, 1], [500, tau], [600, 0.1]] } }));
+    const get = x => [x.objects[1].faces.front.absorbedW, x.objects[2].faces.front.absorbedW, x.objects[0].volumeAbsorbedW];
+    const ok = x => { const [t, rr, a] = get(x); return Math.abs(t - T) < 1e-12 && Math.abs(rr - Rf) < 1e-12 && Math.abs(a - (1 - T - Rf)) < 1e-12; };
+    check("absorbing slab matches the exact formula", ok(viaK) && ok(viaTable), { expected: [T, Rf, 1 - T - Rf], viaK: get(viaK), viaTable: get(viaTable) });
+    const mid = absorptionPerMm({ internalTransmittance: { thicknessMm: 10, points: [[600, 0.5], [400, 1]] } }, 500);
+    check("internal transmittance table", Math.abs(mid - Math.LN2 / 20) < 1e-15 && absorptionPerMm({ formula: "constant", n: 1 }, 500) === 0, { mid });
+  }
+
+  // 14e. Far field of point sources: P/(2π(1 − cos θ)) W/sr inside a cone, P/4π for an isotropic source.
+  const bare = (sources, analyses, objects = [], settings = {}) => ({ model: { materials: [], wavelengths: [{ id: "w", label: "w", lambdaNm: 550, weight: 1 }], objects, sources, analyses, settings } });
+  {
+    const point = (half, sampling) => ({ id: "p", name: "P", kind: "point", position: [0, 0, 0], direction: [0, 1, 1], powerW: 2, rayCount: 200000, point: { coneHalfAngleDeg: half, sampling } });
+    const far = (thetaMaxDeg, bins) => ({ id: "i", name: "I", kind: "intensity", intensity: { axis: [0, 1, 1], thetaMaxDeg, bins } });
+    const cone = traceScene(bare([point(30, "regular")], [far(60, [12, 8])])).analyses[0], expected = 2 / (2 * Math.PI * (1 - Math.cos(Math.PI / 6)));
+    const iso = traceScene(bare([point(180, "regular")], [far(180, [18, 4])])).analyses[0];
+    check("far-field intensity of a cone and an isotropic source", cone.profileWPerSr.slice(0, 5).every(v => Math.abs(v / expected - 1) < 0.02) && cone.profileWPerSr.slice(7).every(v => v === 0)
+      && Math.abs(cone.totalW - 2) < 1e-9 && Math.abs(cone.halfAngleDeg - 30) < 3 && iso.profileWPerSr.every(v => Math.abs(v * 2 * Math.PI - 1) < 0.03) && cone.totalStdErrW === null,
+      { expected, cone: cone.profileWPerSr, half: cone.halfAngleDeg, iso: iso.profileWPerSr });
+  }
+
+  // 14f. Standard errors. A detector covers a known share p of a random beam, so each ray hits it or not: σ = √(p(1−p)/N).
+  // The reported error must match that, the real scatter between seeds, and (for a pixel) the same formula per pixel.
+  const halfBeam = (seed, rays, settings = {}) => bare(
+    [{ id: "b", name: "Beam", kind: "grid", position: [0, 0, -10], direction: [0, 0, 1], powerW: 1, rayCount: rays, grid: { shape: "rectangle", width: 10, height: 10, sampling: "random" } }],
+    [{ id: "m", name: "Map", kind: "irradiance", object: "d", face: "front", pixels: [2, 2] }],
+    [{ id: "d", name: "Detector", kind: "plate", position: [3.5, 0, 0], plate: { shape: "rectangle", width: 3, height: 10 } }], { randomSeed: seed, ...settings });
+  {
+    const N = 1000, p = 0.3, sigma = Math.sqrt(p * (1 - p) / N), runs = Array.from({ length: 400 }, (_, i) => traceScene(halfBeam(i + 1, N)).analyses[0]);
+    const mean = runs.reduce((s, a) => s + a.totalW, 0) / runs.length, scatter = Math.sqrt(runs.reduce((s, a) => s + (a.totalW - mean) ** 2, 0) / (runs.length - 1));
+    const reported = runs.reduce((s, a) => s + a.totalStdErrW, 0) / runs.length, inside = runs.filter(a => Math.abs(a.totalW - p) <= 2 * a.totalStdErrW).length / runs.length;
+    const pixel = runs.reduce((s, a) => s + a.peakStdErrWPerMm2 * 7.5, 0) / runs.length, pixelSigma = Math.sqrt(0.075 * 0.925 / N);
+    check("standard errors are right", Math.abs(reported / sigma - 1) < 0.02 && Math.abs(scatter / sigma - 1) < 0.12 && inside > 0.92 && inside < 0.98 && Math.abs(pixel / pixelSigma - 1) < 0.12,
+      { sigma, reported, scatter, insideTwoSigma: inside, pixel, pixelSigma });
+  }
+  // 14g. Trace until accurate enough: stops at the target, stays unbiased, and says so when it cannot get there.
+  {
+    const r = traceScene(halfBeam(5, 1000, { targetErrorPercent: 0.5 })), a = r.analyses[0], rel = a.totalStdErrW / a.totalW;
+    const needed = 0.7 / 0.3 / 0.005 ** 2 / 1000;                             // rounds from the formula: (1−p)/p/ε²/N
+    const short = traceScene(halfBeam(5, 1000, { targetErrorPercent: 0.5, maxRounds: 3 })), capped = traceScene(halfBeam(5, 1000, { targetErrorPercent: 0.5 }), { rayCountCap: 100 });
+    check("trace until the error target", r.targetReached === true && rel <= 0.005 && Math.abs(r.rounds / needed - 1) < 0.1 && Math.abs(a.totalW - 0.3) < 4 * a.totalStdErrW
+      && Math.abs(r.totals.emittedW - 1) < 1e-9 && short.rounds === 3 && short.targetReached === false && short.warnings.some(w => w.includes("not reached")) && capped.rounds === 1,
+      { rounds: r.rounds, needed, total: a.totalW, rel });
+  }
+  // 14h. Ray paths: every emitted watt belongs to exactly one path; the beam splitter's two arms are the top paths.
+  {
+    const r = traceScene(splitter, { rayCountCap: 500 }), lens = traceScene(singlet3d, { rayCountCap: 500 }), lossy = traceScene(slab({ k: 1e-6 }));
+    const sum = x => x.paths.reduce((s, p) => s + p.fluxW, 0) + x.otherPathsW;
+    const arms = r.paths.slice(0, 2).map(p => `${p.steps.map(s => s.event).join()}>${p.end.object}`).sort();
+    check("ray paths account for all the light", [r, lens, lossy].every(x => Math.abs(sum(x) - 1) < 1e-9) && r.paths.slice(0, 2).every(p => Math.abs(p.fluxW - 0.49) < 1e-9)
+      && arms[0].startsWith("reflect>Detector B") && arms[1].startsWith("transmit>Detector A") && lens.paths[0].steps.map(s => s.event).join() === "transmit,transmit" && lossy.paths.some(p => p.end.type === "bulk"),
+      { arms, lens: lens.paths.slice(0, 3), count: lens.pathCount });
+  }
+
+  // 14i. A stored result survives the project file; edits change the key, field order does not; bad records are refused.
+  {
+    const model = clone(singlet3d);
+    model.model.analyses.push({ id: "ff", name: "Far", kind: "intensity", intensity: { axis: [0, 0, 1], thetaMaxDeg: 20, bins: [20, 4] } });
+    const r = traceScene(model, { rayCountCap: 2000 }), text = JSON.stringify(packResult(r, model)), back = unpackResult(JSON.parse(text));
+    const close = (a, b) => a.length === b.length && a.every((v, i) => Math.abs(v - b[i]) <= 1e-6 * Math.abs(v));
+    const reordered = { model: Object.fromEntries(Object.entries(model.model).reverse()) }, edited = clone(model); edited.model.objects[0].position[2] = 1e-6;
+    const refused = bad => { try { unpackResult(bad); return false; } catch { return true; } };
+    const huge = { ...r, analyses: [{ ...r.analyses[0], wPerMm2: new Array(1.6e6).fill(1), xyz: [] }] };
+    let tooLarge = false; try { packResult(huge, model); } catch { tooLarge = true; }
+    check("saved result round trip", close(r.analyses[0].wPerMm2, back.result.analyses[0].wPerMm2) && close(r.analyses[0].xyz, back.result.analyses[0].xyz) && close(r.analyses[1].wPerSr, back.result.analyses[1].wPerSr)
+      && back.result.totals.absorbedW === r.totals.absorbedW && back.modelKey === modelKey(reordered) && back.modelKey !== modelKey(edited)
+      && refused(null) && refused({ format: "x" }) && refused({ format: "raytrace3d-saved/1", result: {} }) && tooLarge, { characters: text.length });
+    const far = intensityCsv(r.analyses[1], r).split("\r\n"), head = far.findIndex(l => l.startsWith("azimuth"));
+    check("far-field and path CSV", far.slice(head + 2).filter(Boolean).length === 4 && far[head + 1].split(",").length === 21 && fluxReportCsv(r).includes("Singlet front (through) → Singlet back (through) → absorbed at Detector front"), { head: far[head + 1].slice(0, 80) });
+  }
+  // 14j. Guided start: an empty model has everything to do; a finished one only lacks the trace.
+  {
+    const empty = guideSteps({ model: {} }, false), ready = guideSteps(splitter, false), lens = clone(splitter);
+    lens.model.objects.push({ id: "n", name: "New lens", kind: "lens", material: "" });
+    check("guided start", empty.every(s => !s.done) && ready.map(s => s.done).join() === "true,true,true,false" && guideSteps(splitter, true).every(s => s.done)
+      && guideSteps(lens, false)[1].hint.includes("New lens")
+      && guideSteps({ model: { objects: [{ id: "c", kind: "cpc", cpc: { filled: false } }] } }, false)[1].done && !guideSteps({ model: { objects: [{ id: "c", kind: "cpc", cpc: { filled: true } }] } }, false)[1].done, { ready });
   }
 
   // 15. Reproducibility: same seed → identical result; RNG mean ≈ 0.5.

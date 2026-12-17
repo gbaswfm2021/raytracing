@@ -1,0 +1,171 @@
+{
+  "application": "raytracing",
+  "modelFormat": "raytrace3d-model/1",
+  "x-fullmeta-schema": "../../applications/raytracing/raytracing3d.schema.json",
+  "metadata": {
+    "id": "raytrace3d_fresnel_cpc",
+    "name": "Fresnel lens with a solid glass CPC",
+    "description": "Two-stage solar concentrator: an acrylic Fresnel lens and a solid N-BK7 CPC that guides the light to a 4 mm cell by total internal reflection. The cell is the CPC's exit surface set to an absorber, which means perfect optical contact."
+  },
+  "model": {
+    "materials": [
+      {
+        "id": "air",
+        "name": "Air (n = 1, glass-catalogue convention)",
+        "formula": "constant",
+        "n": 1.0
+      },
+      {
+        "id": "acrylic",
+        "name": "Acrylic (n = 1.49, no dispersion)",
+        "formula": "constant",
+        "n": 1.49,
+        "reference": "Typical value near 590 nm. Replace it with data for your own material."
+      },
+      {
+        "id": "N-BK7",
+        "name": "SCHOTT N-BK7",
+        "formula": "sellmeier",
+        "B": [
+          1.03961212,
+          0.231792344,
+          1.01046945
+        ],
+        "C": [
+          0.00600069867,
+          0.0200179144,
+          103.560653
+        ],
+        "validRangeUm": [
+          0.3,
+          2.5
+        ],
+        "reference": "SCHOTT optical glass data sheet N-BK7 (nd = 1.51680, vd = 64.17). Relative to air."
+      }
+    ],
+    "wavelengths": [
+      {
+        "id": "d",
+        "label": "d",
+        "lambdaNm": 587.5618,
+        "weight": 1
+      }
+    ],
+    "surfaceProperties": [
+      {
+        "id": "cell",
+        "name": "Solar cell (absorbs all)",
+        "kind": "absorber"
+      }
+    ],
+    "objects": [
+      {
+        "id": "lens",
+        "name": "Fresnel lens",
+        "kind": "fresnel",
+        "position": [
+          0,
+          0,
+          0
+        ],
+        "rotationDeg": [
+          0,
+          0,
+          0
+        ],
+        "material": "acrylic",
+        "surfaceProperty": "",
+        "fresnel": {
+          "diameter": 60,
+          "focalLength": 80,
+          "pitch": 0.5,
+          "baseThickness": 2,
+          "designWavelengthNm": 600
+        }
+      },
+      {
+        "id": "cpc",
+        "name": "Glass CPC",
+        "kind": "cpc",
+        "position": [
+          0,
+          0,
+          81
+        ],
+        "rotationDeg": [
+          0,
+          0,
+          0
+        ],
+        "material": "N-BK7",
+        "surfaceProperty": "",
+        "faceProperties": {
+          "exit": "cell"
+        },
+        "cpc": {
+          "shape": "round",
+          "acceptanceHalfAngleDeg": 30,
+          "exitSize": 4,
+          "lengthFraction": 1,
+          "troughLength": 50,
+          "filled": true
+        }
+      }
+    ],
+    "sources": [
+      {
+        "id": "sun",
+        "name": "Sunlight",
+        "kind": "grid",
+        "position": [
+          0,
+          0,
+          -10
+        ],
+        "direction": [
+          0,
+          0,
+          1
+        ],
+        "powerW": 1,
+        "rayCount": 30000,
+        "spectrum": {
+          "kind": "blackbody",
+          "temperatureK": 5778,
+          "minNm": 350,
+          "maxNm": 1150
+        },
+        "grid": {
+          "shape": "circle",
+          "diameter": 59,
+          "sampling": "random",
+          "divergenceHalfAngleDeg": 0.267
+        }
+      }
+    ],
+    "analyses": [
+      {
+        "id": "cellmap",
+        "name": "Light on the cell",
+        "kind": "irradiance",
+        "object": "cpc",
+        "face": "exit",
+        "pixels": [
+          64,
+          64
+        ]
+      }
+    ],
+    "settings": {
+      "ambientMaterial": "air",
+      "rayHandling": "split",
+      "fluxThreshold": 0.0001,
+      "maxIntersections": 200,
+      "randomSeed": 1,
+      "displayRays": 80,
+      "previewRayCap": 2000,
+      "targetErrorPercent": 0,
+      "maxRounds": 100
+    }
+  }
+}

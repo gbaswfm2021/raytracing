@@ -9,8 +9,11 @@
 //
 // Pure JS with no DOM access: runs on the main thread (tests, single rays) and in js/trace3d-worker.js.
 
-import { outsideValidRange, refractiveIndex, wavelengthColor, LINES } from "./materials.js";
+import { absorbs, absorptionPerMm, outsideValidRange, refractiveIndex, wavelengthColor, LINES } from "./materials.js";
 import { cieXYZ, compileSpectrum, planckRelative } from "./spectra.js";
+import { asphericCap, cpcGeometry, fresnelProfile, revolvedFaces } from "./shapes3d.js";
+import { compileMesh, meshHits } from "./mesh3d.js";
+import { compileScatter, scatterBranches } from "./scatter3d.js";
 
 export { compileSpectrum, planckRelative };
 
@@ -290,15 +293,29 @@ export const FACES = Object.freeze({
   sphere: ["surface"],
   plate: ["front"],
   prism: ["entrance", "exit", "base", "top", "bottom"],
+  dish: ["front"],
+  fresnel: ["flat", "edge", "facets", "steps"],
 });
 
-function buildGeometry(o, label) {
+/** environment: { meshes (document.raytraceMeshes), index(λ) of the object's material, warnings }. */
+function buildGeometry(o, label, environment) {
   const kind = o.kind;
   if (kind === "lens") {
     const L = o.lens || {};
     const R1 = num(L.radius1, 0), R2 = num(L.radius2, 0), k1 = num(L.conic1, 0), k2 = num(L.conic2, 0);
     const t = num(L.thickness, 5), r = num(L.diameter, 25) / 2;
     const c1 = R1 ? 1 / R1 : 0, c2 = R2 ? 1 / R2 : 0;
+    const terms = list => (Array.isArray(list) ? list.map(Number) : []).map(v => (Number.isFinite(v) ? v : 0));
+    const a1 = terms(L.asphere1), a2 = terms(L.asphere2), curved = a1.some(v => v !== 0) || a2.some(v => v !== 0);
+    if (curved) {
+      if (!(r > 0)) throw new Error(`${label}: the diameter must be positive.`);
+      const front = asphericCap("front", 0, c1, k1, a1, r, +1), back = asphericCap("back", t, c2, k2, a2, r, -1);
+      if (!front || !back) throw new Error(`${label}: the diameter is larger than a surface allows.`);
+      const at = (cap, f) => cap.tess().flat().reduce((best, v) => (Math.abs(Math.hypot(v.p[0], v.p[1]) - f * r) < Math.abs(best[0] - f * r) ? [Math.hypot(v.p[0], v.p[1]), v.p[2]] : best), [Infinity, 0])[1];
+      for (const f of [0, 0.25, 0.5, 0.75, 1]) if (!(at(back, f) > at(front, f))) throw new Error(`${label}: the surfaces cross (increase thickness or reduce diameter).`);
+      return { solid: true, radius: Math.hypot(r, Math.max(...front.zRange.map(Math.abs), ...back.zRange.map(Math.abs))),
+        faces: [front, back, cylinderSide("edge", r, at(front, 1), at(back, 1))] };
+    }
     const z0 = conicSag(c1, k1, r * r), z1 = t + conicSag(c2, k2, r * r);
     if (!(r > 0) || !Number.isFinite(z0) || !Number.isFinite(z1)) throw new Error(`${label}: the diameter is larger than a surface allows.`);
     if (!(z1 > z0)) throw new Error(`${label}: the edge thickness is not positive (increase thickness or reduce diameter).`);
@@ -338,16 +355,72 @@ function buildGeometry(o, label) {
     if (!((bound.r ?? Math.min(bound.hu, bound.hv)) > 0)) throw new Error(`${label}: plate size must be positive.`);
     return { solid: false, radius: bound.r ?? Math.hypot(bound.hu, bound.hv), faces: [planeFace("front", 2, 0, 1, [0, 1], bound)] };
   }
+  if (kind === "dish") {
+    const D = o.dish || {}, R = num(D.radius, -100), r = num(D.diameter, 50) / 2, hole = Math.max(0, num(D.holeDiameter, 0)) / 2, c = R ? 1 / R : 0, k = num(D.conic, -1);
+    const edge = conicSag(c, k, r * r);
+    if (!(r > hole) || !Number.isFinite(edge)) throw new Error(`${label}: the mirror diameter does not fit its radius of curvature or hole.`);
+    const cap = conicCap("front", 0, c, k, r, +1), open = uv => uv[0] * uv[0] + uv[1] * uv[1] >= hole * hole;
+    return { solid: false, radius: Math.hypot(r, edge), faces: [hole > 0
+      ? { ...cap, hit: (p, d) => cap.hit(p, d).filter(h => open(h.uv)), tess: () => cap.tess().filter(tri => tri.every(v => open([v.p[0] * (1 + 1e-9), v.p[1] * (1 + 1e-9)]))) } : cap] };
+  }
+  if (kind === "cpc") {
+    const C = o.cpc || {}, shape = ["round", "square", "trough"].includes(C.shape) ? C.shape : "round";
+    const exitSize = num(C.exitSize, 10), acceptanceDeg = num(C.acceptanceHalfAngleDeg, 30), lengthFraction = num(C.lengthFraction, 1), across = num(C.troughLength, 50);
+    if (!(exitSize > 0 && acceptanceDeg > 0 && acceptanceDeg < 90 && lengthFraction > 0 && lengthFraction <= 1 && across > 0)) {
+      throw new Error(`${label}: a CPC needs a positive exit size, an acceptance half-angle between 0° and 90° and a length fraction up to 1.`);
+    }
+    const g = cpcGeometry({ shape, exitSize, acceptanceDeg, lengthFraction, across, filled: C.filled === true });
+    return { solid: C.filled === true, radius: g.radius, faces: g.faces };
+  }
+  if (kind === "fresnel") {
+    const F = o.fresnel || {}, radius = num(F.diameter, 50) / 2, focal = num(F.focalLength, 50), pitch = num(F.pitch, 0.5), base = num(F.baseThickness, 2);
+    const n = environment.index(num(F.designWavelengthNm, 550));
+    if (!(radius > 0 && focal > 0 && pitch > 0 && base > 0)) throw new Error(`${label}: a Fresnel lens needs positive sizes and a positive focal length.`);
+    if (radius / pitch > 2000) throw new Error(`${label}: more than 2000 grooves; use a larger pitch.`);
+    const { points, names, depth } = fresnelProfile({ radius, focal, pitch, base, n });
+    // β, the turning angle of the outermost facet, must stay below what a single refraction can do.
+    if (!(n > 1) || points.some(p => !Number.isFinite(p[0]) || p[0] < 0) || Math.atan2(radius, focal) >= Math.acos(1 / n) * 0.999) {
+      throw new Error(`${label}: the focal length is too short for this diameter and material (the outer grooves cannot bend light that far).`);
+    }
+    return { solid: true, radius: Math.hypot(radius, base + depth), faces: revolvedFaces(points, i => names[i]) };
+  }
+  if (kind === "revolved") {
+    const V = o.revolved || {}, solid = V.solid !== false;
+    const points = (Array.isArray(V.profile) ? V.profile : []).map(p => [num(p?.[0], NaN), num(p?.[1], NaN)]);
+    if (points.length < 2 || points.some(p => !Number.isFinite(p[0]) || !(p[1] >= 0))) throw new Error(`${label}: the profile needs at least two points [z, r] with r ≥ 0.`);
+    if (solid) {
+      if (points[0][1] > 0) points.unshift([points[0][0], 0]);
+      if (points.at(-1)[1] > 0) points.push([points.at(-1)[0], 0]);
+      let area = 0;
+      for (let i = 0; i < points.length; i++) { const [z0, r0] = points[i], [z1, r1] = points[(i + 1) % points.length]; area += z0 * r1 - z1 * r0; }
+      if (Math.abs(area) < 1e-12) throw new Error(`${label}: the profile encloses no volume.`);
+      if (area > 0) points.reverse();                                        // the outside must be on the left
+    }
+    return { solid, radius: Math.max(...points.map(p => Math.hypot(...p))), faces: revolvedFaces(points, i => `segment ${i + 1}`) };
+  }
+  if (kind === "mesh") {
+    const M = o.mesh || {}, scaleToMm = num(M.scale, 1);
+    if (!(scaleToMm > 0)) throw new Error(`${label}: the scale must be positive.`);
+    const stored = environment.meshes?.[M.meshId];
+    if (!stored) return { solid: false, radius: 0, faces: [], missing: M.meshId ? "its CAD data is not in this project; import the file again" : "choose its CAD file" };
+    let mesh;
+    try { mesh = compileMesh(stored, { scale: scaleToMm, creaseDeg: Math.min(180, Math.max(0.1, num(M.edgeAngleDeg, 20))), smooth: M.smooth !== false }); }
+    catch (error) { return { solid: false, radius: 0, faces: [], missing: error.message }; }
+    if (!mesh.closed) environment.warnings.push(`${label} is not a closed solid, so it is treated as a thin shell: light can be reflected or absorbed but not refracted.`);
+    return { solid: mesh.closed, radius: mesh.radius, faces: mesh.faces, mesh };
+  }
   throw new Error(`${label}: unknown object kind "${kind}".`);
 }
 
 // ---- surface properties ------------------------------------------------------------------------------
 const DEFAULT_GLASS = Object.freeze({ id: "(default)", name: "Uncoated (Fresnel)", kind: "fresnel" });
+const DEFAULT_MIRROR = Object.freeze({ id: "(default)", name: "Ideal mirror (100 %)", kind: "mirror", reflectance: 1 });
 const DEFAULT_ABSORBER = Object.freeze({ id: "(default)", name: "Absorber", kind: "absorber" });
 
 function normalizeProperty(p, warnings) {
-  const kind = ["fresnel", "mirror", "absorber", "table"].includes(p.kind) ? p.kind : "fresnel";
-  const out = { id: p.id, name: p.name || p.id, kind };
+  const kind = ["fresnel", "mirror", "absorber", "table", "coating"].includes(p.kind) ? p.kind : "fresnel";
+  const out = { id: p.id, name: p.name || p.id, kind, scatter: compileScatter(p.scatter, p.name || p.id, warnings) };
+  if (kind === "coating") out.coating = compileCoating(p.coating?.points, out.name, warnings);
   if (kind === "mirror") out.reflectance = Math.min(1, Math.max(0, num(p.reflectance, 1)));
   if (kind === "table") {
     let A = Math.max(0, num(p.absorptance, 0)), R = Math.max(0, num(p.reflectance, 0)), T = Math.max(0, num(p.transmittance, 1));
@@ -361,6 +434,33 @@ function normalizeProperty(p, warnings) {
   return out;
 }
 
+/**
+ * Coating data [[nm, angle of incidence in degrees, R, T], …] → (λ, cos θ) ↦ [R, T]: linear in wavelength within each
+ * measured angle, then linear in angle, constant beyond the ends. What is neither reflected nor transmitted is absorbed.
+ */
+export function compileCoating(points, name, warnings = []) {
+  const rows = (Array.isArray(points) ? points : []).map(p => [0, 1, 2, 3].map(i => Number(p?.[i])));
+  if (!rows.length || rows.some(r => r.some(v => !Number.isFinite(v)))) throw new Error(`Surface property ${name}: the coating needs rows of wavelength (nm), angle (deg), R and T.`);
+  if (rows.some(r => r[2] < 0 || r[3] < 0 || r[2] + r[3] > 1 + 1e-9)) warnings.push(`Surface property ${name}: some rows have R + T above 1 or negative values; they are limited to 0–1.`);
+  const angles = new Map();
+  for (const [l, a, R, T] of rows) {
+    const r = Math.max(0, R), t = Math.max(0, T), s = Math.max(1, r + t);
+    angles.set(a, [...(angles.get(a) || []), [l, r / s, t / s]]);
+  }
+  const tables = [...angles].sort((a, b) => a[0] - b[0]).map(([a, list]) => [a, list.sort((x, y) => x[0] - y[0])]);
+  const mix = (list, x) => {
+    let i = list.findIndex(row => row[0] >= x);
+    if (i === 0) return list[0]; if (i < 0) return list.at(-1);
+    const a = list[i - 1], b = list[i], f = (x - a[0]) / (b[0] - a[0]);
+    return a.map((v, k) => v + f * (b[k] - v));
+  };
+  return (lambdaNm, cosI) => {
+    const angle = Math.acos(Math.min(1, Math.abs(cosI))) * 180 / Math.PI;
+    const found = mix(tables.map(([a, list]) => { const [, R, T] = mix(list, lambdaNm); return [a, R, T]; }), angle);
+    return [found[1], found[2]];
+  };
+}
+
 /** Unpolarised Fresnel reflectance; 1 for total internal reflection. */
 export function fresnelReflectance(n1, n2, cosI) {
   const eta = n1 / n2, k = 1 - eta * eta * (1 - cosI * cosI);
@@ -372,32 +472,43 @@ export function fresnelReflectance(n1, n2, cosI) {
 }
 
 /** Branches at a face: [{ kind: absorb|reflect|transmit, fraction, d? }], fractions summing to 1. */
-function interact(prop, d, nOut, n1, n2, solid) {
-  const nf = dot(d, nOut) > 0 ? neg(nOut) : nOut;                // normal facing the incoming ray
+// ng: true normal where it differs from nOut (smoothed CAD surfaces); it decides which side light goes to.
+// rng is needed for scattering only; without it (single-ray checks) surfaces stay specular.
+function interact(prop, d, nOut, n1, n2, solid, ng, lambdaNm, rng) {
+  const gf = ng ? (dot(d, ng) > 0 ? neg(ng) : ng) : null;
+  let nf = (ng ? dot(d, ng) : dot(d, nOut)) > 0 ? neg(nOut) : nOut;                // normal facing the incoming ray
+  if (gf && dot(d, nf) >= 0) nf = gf;
   const cosI = -dot(nf, d);
-  const reflectDir = () => norm(sub(d, scale(nf, 2 * dot(d, nf))));
+  const reflectDir = () => {
+    const r = norm(sub(d, scale(nf, 2 * dot(d, nf))));
+    return gf && dot(r, gf) <= 0 ? norm(sub(d, scale(gf, 2 * dot(d, gf)))) : r;
+  };
   const refractDir = () => {
     if (!solid || n1 === n2) return d;
     const eta = n1 / n2, k = 1 - eta * eta * (1 - cosI * cosI);
     if (k < 0) return null;
-    return norm(add(scale(d, eta), scale(nf, eta * cosI - Math.sqrt(k))));
+    const r = norm(add(scale(d, eta), scale(nf, eta * cosI - Math.sqrt(k))));
+    if (!gf || dot(r, gf) < 0) return r;
+    const c = -dot(gf, d), q = 1 - eta * eta * (1 - c * c);
+    return q < 0 ? null : norm(add(scale(d, eta), scale(gf, eta * c - Math.sqrt(q))));
   };
   const out = [];
   const push = (kind, fraction, dir) => { if (fraction > 0) out.push(dir ? { kind, fraction, d: dir } : { kind, fraction }); };
   if (prop.kind === "absorber") push("absorb", 1);
   else if (prop.kind === "mirror") { push("reflect", prop.reflectance, reflectDir()); push("absorb", 1 - prop.reflectance); }
-  else if (prop.kind === "table") {
+  else if (prop.kind === "table" || prop.kind === "coating") {
     const t = refractDir();
-    push("absorb", prop.absorptance);
-    if (t) { push("reflect", prop.reflectance, reflectDir()); push("transmit", prop.transmittance, t); }
-    else push("reflect", prop.reflectance + prop.transmittance, reflectDir());       // TIR: the transmitted part reflects
+    const [R, T] = prop.coating ? prop.coating(lambdaNm, cosI) : [prop.reflectance, prop.transmittance];
+    push("absorb", prop.coating ? 1 - R - T : prop.absorptance);
+    if (t) { push("reflect", R, reflectDir()); push("transmit", T, t); }
+    else push("reflect", R + T, reflectDir());       // TIR: the transmitted part reflects
   } else {                                                                            // fresnel
     const t = refractDir();
     if (!t) push("reflect", 1, reflectDir());
     else if (!solid || n1 === n2) push("transmit", 1, t);
     else { const R = fresnelReflectance(n1, n2, cosI); push("reflect", R, reflectDir()); push("transmit", 1 - R, t); }
   }
-  return out;
+  return prop.scatter && rng ? scatterBranches(prop.scatter, out, gf || nf, rng) : out;
 }
 
 // ---- scene compilation --------------------------------------------------------------------------------
@@ -426,25 +537,40 @@ export function compileScene(document) {
     return p;
   };
 
-  const objects = (Array.isArray(model.objects) ? model.objects : []).map((o, index) => {
-    const id = str(o?.id) || `object${index}`, name = str(o?.name) || id, label = `Object ${name}`;
-    const geometry = buildGeometry(o || {}, label);
-    if (geometry.solid && !str(o.material)) throw new Error(`${label} needs a material.`);
-    const defaultProp = str(o.surfaceProperty) ? property(o.surfaceProperty, label) : geometry.solid ? DEFAULT_GLASS : DEFAULT_ABSORBER;
+  let sceneIndex = 0;
+  const objects = (Array.isArray(model.objects) ? model.objects : []).flatMap((o, modelIndex) => {
+    const id = str(o?.id) || `object${modelIndex}`, name = str(o?.name) || id, label = `Object ${name}`;
+    const geometry = buildGeometry(o || {}, label, { warnings, meshes: document?.raytraceMeshes,
+      index: lambdaNm => { const m = materials.get(str(o?.material)); return m ? refractiveIndex(m, lambdaNm) : 1.5; } });
+    // An unfinished object must not stop the whole scene: it is still drawn, but rays ignore it (skipped).
+    const solidMaterial = geometry.solid ? materials.get(str(o.material)) || null : null;
+    const skipped = Boolean(geometry.missing) || (geometry.solid && !solidMaterial);
+    if (geometry.missing) warnings.push(`${name} is left out of the trace: ${geometry.missing}.`);
+    else if (skipped) warnings.push(`${name} is left out of the trace: ${str(o.material) ? `its material "${o.material}" does not exist` : "choose a material for it"}.`);
+    const defaultProp = str(o.surfaceProperty) ? property(o.surfaceProperty, label) : geometry.solid ? DEFAULT_GLASS : o.kind === "dish" || o.kind === "cpc" ? DEFAULT_MIRROR : DEFAULT_ABSORBER;
     const faceProps = {};
     for (const [face, propId] of Object.entries(o.faceProperties || {})) {
       if (!str(propId)) continue;
       if (!geometry.faces.some(f => f.name === face)) { warnings.push(`${label} has no face "${face}"; its surface property is ignored.`); continue; }
       faceProps[face] = property(propId, `${label} face ${face}`);
     }
-    return {
-      index, id, name, kind: o.kind, solid: geometry.solid, faces: geometry.faces, radius: geometry.radius,
-      position: num3(o.position), R: rotationMatrix(num3(o.rotationDeg)),
-      material: geometry.solid ? material(o.material, label) : null,
+    const base = {
+      modelIndex, id, name, kind: o.kind, solid: geometry.solid, faces: geometry.faces, mesh: geometry.mesh || null, radius: geometry.radius,
+      R: rotationMatrix(num3(o.rotationDeg)),
+      material: solidMaterial, skipped,
       defaultProp, faceProps, propertyOf(face) { return faceProps[face] || defaultProp; },
     };
+    // Copies in a grid across the object's own x and y. They share one entry in every report (first = the entry's index).
+    const counts = [0, 1].map(i => Math.max(1, Math.trunc(num(o.array?.counts?.[i], 1)))), spacing = [0, 1].map(i => num(o.array?.spacing?.[i], 0));
+    if (counts[0] * counts[1] > 2500) throw new Error(`${label}: an array can have at most 2500 copies.`);
+    const first = sceneIndex, position = num3(o.position), copies = [];
+    for (let j = 0; j < counts[1]; j++) for (let i = 0; i < counts[0]; i++) {
+      const shift = mul(base.R, [(i - (counts[0] - 1) / 2) * spacing[0], (j - (counts[1] - 1) / 2) * spacing[1], 0]);
+      copies.push({ ...base, index: sceneIndex++, first, position: counts[0] * counts[1] > 1 ? add(position, shift) : position });
+    }
+    return copies;
   });
-  const objectById = new Map(objects.map(o => [o.id, o]));
+  const objectById = new Map(objects.filter(o => o.index === o.first).map(o => [o.id, o]));
 
   const declared = (Array.isArray(model.wavelengths) ? model.wavelengths : []).filter(w => w && Number.isFinite(Number(w.lambdaNm)));
   const wavelengths = (declared.length ? declared : [{ id: "d", label: "d", lambdaNm: LINES.d, weight: 1 }]).map((w, i) => {
@@ -463,13 +589,15 @@ export function compileScene(document) {
     if (dot(direction, direction) === 0) throw new Error(`Source ${s?.name || id}: direction must not be zero.`);
     const [u, v] = basis(direction);
     return {
-      id, name: str(s?.name) || id, kind: s?.kind === "point" ? "point" : "grid", position: num3(s?.position), direction, u, v,
+      id, name: str(s?.name) || id, kind: s?.kind === "point" || s?.kind === "area" ? s.kind : "grid", position: num3(s?.position), direction, u, v,
       powerW: Math.max(0, num(s?.powerW, 1)), rayCount: Math.max(1, Math.min(1e7, Math.trunc(num(s?.rayCount, 1000)))),
       grid: { shape: s?.grid?.shape === "rectangle" ? "rectangle" : "circle", diameter: Math.max(0, num(s?.grid?.diameter, 10)),
         width: Math.max(0, num(s?.grid?.width, 10)), height: Math.max(0, num(s?.grid?.height, 10)),
         sampling: s?.grid?.sampling === "regular" ? "regular" : "random",
         divergenceRad: Math.min(90, Math.max(0, num(s?.grid?.divergenceHalfAngleDeg, 0))) * Math.PI / 180 },
       spectrum: compileSpectrum(s?.spectrum, `Source ${s?.name || id}`),
+      area: { shape: s?.area?.shape === "rectangle" ? "rectangle" : "circle", diameter: Math.max(0, num(s?.area?.diameter, 1)), width: Math.max(0, num(s?.area?.width, 1)),
+        height: Math.max(0, num(s?.area?.height, 1)), coneHalfAngleDeg: Math.min(90, Math.max(0, num(s?.area?.coneHalfAngleDeg, 90))) },
       point: { coneHalfAngleDeg: Math.min(180, Math.max(0, num(s?.point?.coneHalfAngleDeg, 180))),
         sampling: s?.point?.sampling === "regular" ? "regular" : "random" },
     };
@@ -484,18 +612,31 @@ export function compileScene(document) {
     }
   }
 
-  const analyses = (Array.isArray(model.analyses) ? model.analyses : []).map((a, index) => {
+  const analyses = (Array.isArray(model.analyses) ? model.analyses : []).flatMap((a, index) => {
     const id = str(a?.id) || `analysis${index}`, label = `Analysis ${a?.name || id}`;
+    if (a?.kind === "intensity") {
+      const axis = norm(num3(a.intensity?.axis, [0, 0, 1]));
+      if (dot(axis, axis) === 0) throw new Error(`${label}: the axis must not be zero.`);
+      const [u, v] = basis(axis), bins = Array.isArray(a.intensity?.bins) ? a.intensity.bins : [];
+      const bin = (value, fallback, max) => Math.max(1, Math.min(max, Math.trunc(num(value, fallback))));
+      return [{ id, name: str(a.name) || id, kind: "intensity", axis, u, v,
+        thetaMax: Math.min(180, Math.max(0.01, num(a.intensity?.thetaMaxDeg, 90))) * Math.PI / 180,
+        nx: bin(bins[0], 90, 1800), ny: bin(bins[1], 36, 720) }];
+    }
     const object = objectById.get(a?.object);
-    if (!object) throw new Error(`${label} refers to unknown object "${a?.object}".`);
+    if (!object) {
+      warnings.push(`${label} is left out: ${str(a?.object) ? `its object "${a.object}" does not exist` : "choose an object for it"}.`);
+      return [];
+    }
     const face = object.faces.find(f => f.name === (str(a.face) || "front"));
-    if (!face) throw new Error(`${label}: object ${object.name} has no face "${a.face}" (faces: ${object.faces.map(f => f.name).join(", ")}).`);
+    const leaveOut = reason => { warnings.push(`${label} is left out: ${reason}.`); return []; };
+    if (!face) return leaveOut(`${object.name} has no surface "${a.face || "front"}"${object.faces.length ? ` (it has ${object.faces.slice(0, 8).map(f => f.name).join(", ")}${object.faces.length > 8 ? ", …" : ""})` : ""}`);
     const size = Array.isArray(a.sizeMm) && a.sizeMm.length === 2 ? a.sizeMm.map(Number) : null;
     const extent = size && size.every(x => x > 0) ? [-size[0] / 2, size[0] / 2, -size[1] / 2, size[1] / 2] : face.extent;
-    if (!extent) throw new Error(`${label}: face ${face.name} has no flat chart; set sizeMm.`);
+    if (!extent) return leaveOut(`${face.name} of ${object.name} curves around too far for a flat map; its power is in the flux report`);
     const [nx, ny] = num3(a.pixels, [64, 64, 0]).slice(0, 2).map(n => Math.max(1, Math.min(1000, Math.trunc(n))));
-    return { id, name: str(a.name) || id, kind: "irradiance", objectId: object.id, face: face.name, extent, nx, ny,
-      display: a.display === "color" ? "color" : "power" };
+    return [{ id, name: str(a.name) || id, kind: "irradiance", objectId: object.id, face: face.name, extent, nx, ny,
+      display: a.display === "color" ? "color" : "power" }];
   });
 
   let sceneRadius = 1;
@@ -511,8 +652,11 @@ export function compileScene(document) {
       randomSeed: Math.trunc(num(settings.randomSeed, 1)),
       displayRays: Math.max(0, Math.trunc(num(settings.displayRays, 200))),
       previewRayCap: Math.max(1, Math.trunc(num(settings.previewRayCap, 2000))),
+      targetError: Math.max(0, num(settings.targetErrorPercent, 0)) / 100,
+      maxRounds: Math.max(1, Math.min(10000, Math.trunc(num(settings.maxRounds, 100)))),
     },
   };
+  scene.absorbing = used.some(absorbs);
   scene.indices = wavelengths.map(w => indexTable(scene, w.lambdaNm));
   warnings.push(...overlapWarnings(objects));
   return scene;
@@ -531,8 +675,9 @@ const OVERLAP_PROBE = norm([0.5773, 0.5774, 0.5775]);
  * other solids: touching faces (cemented lenses) give no hits, real overlaps give many.
  */
 export function overlapWarnings(objects) {
-  const solids = objects.filter(o => o.solid);
-  const samples = new Map(solids.map(o => {
+  const solids = objects.filter(o => o.solid && !o.skipped), known = new Map(), reported = new Set();
+  const samplesOf = o => {
+    if (known.has(o)) return known.get(o);
     const points = [];
     for (const face of o.faces) {
       const tris = face.tess(), step = Math.max(1, Math.floor(tris.length / 60));
@@ -541,21 +686,25 @@ export function overlapWarnings(objects) {
       for (let i = 0; i < tris.length; i += step) {
         const [a, b, c] = tris[i];
         const centre = scale(add(add(a.p, b.p), c.p), 1 / 3), n = norm(add(add(a.n, b.n), c.n));
-        const exact = face.hit(sub(centre, scale(n, 1)), n).reduce((best, h) => (!best || Math.abs(h.t - 1) < Math.abs(best.t - 1) ? h : best), null);
+        const exact = o.mesh ? { t: 1, n } : face.hit(sub(centre, scale(n, 1)), n).reduce((best, h) => (!best || Math.abs(h.t - 1) < Math.abs(best.t - 1) ? h : best), null);
         if (!exact) continue;
         const onSurface = add(sub(centre, scale(n, 1)), scale(n, exact.t));
         points.push(add(mul(o.R, sub(onSurface, scale(exact.n, 1e-4))), o.position));
       }
     }
-    return [o, points];
-  }));
+    known.set(o, points);
+    return points;
+  };
   const warnings = [];
+  let pairs = 0;
   for (let i = 0; i < solids.length; i++) for (let j = i + 1; j < solids.length; j++) {
     const a = solids[i], b = solids[j];
     const gap = Math.sqrt(dot(sub(a.position, b.position), sub(a.position, b.position)));
-    if (gap > a.radius + b.radius) continue;
-    const count = samples.get(a).filter(p => insideSolid(b, p)).length + samples.get(b).filter(p => insideSolid(a, p)).length;
-    if (count >= 2) warnings.push(`Objects ${a.name} and ${b.name} overlap; the tracer assumes solids do not overlap (touching faces are fine).`);
+    if (gap > a.radius + b.radius || reported.has(`${a.first},${b.first}`)) continue;
+    if (++pairs > 200) { warnings.push("Overlaps were only checked for the first 200 neighbouring pairs of solids."); return warnings; }
+    const count = samplesOf(a).filter(p => insideSolid(b, p)).length + samplesOf(b).filter(p => insideSolid(a, p)).length;
+    if (count >= 2) reported.add(`${a.first},${b.first}`);
+    if (count >= 2) warnings.push(a.first === b.first ? `The copies of ${a.name} overlap; increase the array spacing.` : `Objects ${a.name} and ${b.name} overlap; the tracer assumes solids do not overlap (touching faces are fine).`);
   }
   return warnings;
 }
@@ -567,42 +716,52 @@ export function pickObject(scene, origin, direction) {
   for (const o of scene.objects) objectHits(o, origin, d, hits);
   if (!hits.length) return null;
   const best = hits.reduce((a, b) => (b.t < a.t ? b : a));
-  return { index: best.object.index, id: best.object.id, face: best.face.name, point: add(origin, scale(d, best.t)) };
+  return { index: best.object.modelIndex, name: best.object.name, id: best.object.id, face: best.face.name, point: add(origin, scale(d, best.t)) };
 }
 
-/** Refractive indices of the ambient medium and each solid at one wavelength. */
+/** Refractive indices (and absorption, 1/mm, when any material absorbs) of the ambient medium and each solid. */
 export function indexTable(scene, lambdaNm) {
-  return { ambient: refractiveIndex(scene.ambient, lambdaNm),
-    objects: scene.objects.map(o => (o.material ? refractiveIndex(o.material, lambdaNm) : null)) };
+  return { lambdaNm, ambient: refractiveIndex(scene.ambient, lambdaNm),
+    objects: scene.objects.map(o => (o.material ? refractiveIndex(o.material, lambdaNm) : null)),
+    alpha: scene.absorbing ? { ambient: absorptionPerMm(scene.ambient, lambdaNm),
+      objects: scene.objects.map(o => (o.material ? absorptionPerMm(o.material, lambdaNm) : 0)) } : null };
 }
 
 // ---- one interaction ------------------------------------------------------------------------------------
 function objectHits(o, p, d, out) {
+  // Skip objects whose bounding sphere the ray misses (with a margin far above rounding errors).
+  const x = o.position[0] - p[0], y = o.position[1] - p[1], z = o.position[2] - p[2], along = x * d[0] + y * d[1] + z * d[2];
+  const distance2 = x * x + y * y + z * z, limit = o.radius * o.radius * (1 + 1e-6) + 1e-9 + 1e-10 * distance2;
+  if (distance2 > limit && (along < 0 || distance2 - along * along / dot(d, d) > limit)) return;
+  if (o.mesh) {
+    for (const h of meshHits(o.mesh, mulT(o.R, sub(p, o.position)), mulT(o.R, d))) out.push({ t: h.t, object: o, face: o.faces[h.face], n: mul(o.R, h.n), ng: mul(o.R, h.ng), uv: h.uv });
+    return;
+  }
   const pl = mulT(o.R, sub(p, o.position)), dl = mulT(o.R, d);
   for (const face of o.faces) for (const h of face.hit(pl, dl)) out.push({ t: h.t, object: o, face, n: mul(o.R, h.n), uv: h.uv });
 }
 
 /** Nearest interaction of a ray in medium `inside` (object index, −1 = ambient); null if it leaves the scene. */
-export function stepRay(scene, p, d, inside, nTable) {
+export function stepRay(scene, p, d, inside, nTable, rng) {
   const all = [];
-  for (const o of scene.objects) objectHits(o, p, d, all);
+  for (const o of scene.objects) if (!o.skipped) objectHits(o, p, d, all);
   if (!all.length) return null;
   let best = Infinity;
   for (const h of all) if (h.t < best) best = h.t;
   const near = all.filter(h => h.t - best < COINCIDENT);
   const primary = near.find(h => h.object.index === inside) || near.reduce((a, b) => (b.t < a.t ? b : a));
-  const o = primary.object, nOut = primary.n;
+  const o = primary.object, nOut = primary.n, side = primary.ng || nOut;                // side: true normal, tells in from out
   const n1 = inside >= 0 ? nTable.objects[inside] : nTable.ambient;
   let n2 = n1, nextInside = inside;
   if (o.solid) {
-    if (dot(d, nOut) < 0) { nextInside = o.index; n2 = nTable.objects[o.index]; }
+    if (dot(d, side) < 0) { nextInside = o.index; n2 = nTable.objects[o.index]; }
     else {
-      const partner = near.find(h => h !== primary && h.object.solid && h.object.index !== o.index && dot(d, h.n) < 0);
+      const partner = near.find(h => h !== primary && h.object.solid && h.object.index !== o.index && dot(d, h.ng || h.n) < 0);
       nextInside = partner ? partner.object.index : -1;
       n2 = partner ? nTable.objects[nextInside] : nTable.ambient;
     }
   }
-  const branches = interact(o.propertyOf(primary.face.name), d, nOut, n1, n2, o.solid)
+  const branches = interact(o.propertyOf(primary.face.name), d, nOut, n1, n2, o.solid, primary.ng, nTable.lambdaNm, rng)
     .map(b => ({ ...b, inside: b.kind === "transmit" ? nextInside : inside }));
   return { point: add(p, scale(d, primary.t)), object: o, face: primary.face, uv: primary.uv, branches };
 }
@@ -642,6 +801,16 @@ export function sampleSource(src, rng, cap = Infinity) {
   const count = Math.max(1, Math.min(src.rayCount, cap));
   const out = [];
   const at = (x, y) => add(src.position, add(scale(src.u, x), scale(src.v, y)));
+  if (src.kind === "area") {
+    // Equal brightness in every direction up to the cone's edge (90° = a Lambertian emitter): sin²θ is uniform.
+    const a = src.area, limit = Math.sin(a.coneHalfAngleDeg * Math.PI / 180) ** 2;
+    for (let i = 0; i < count; i++) {
+      const r = a.diameter / 2 * Math.sqrt(rng()), f = 2 * Math.PI * rng(), g = 2 * Math.PI * rng(), sin2 = limit * rng(), sinT = Math.sqrt(sin2);
+      const start = a.shape === "circle" ? at(r * Math.cos(f), r * Math.sin(f)) : at((rng() - 0.5) * a.width, (rng() - 0.5) * a.height);
+      out.push({ p: start, d: norm(add(scale(src.direction, Math.sqrt(1 - sin2)), scale(add(scale(src.u, Math.cos(g)), scale(src.v, Math.sin(g))), sinT))) });
+    }
+    return out;
+  }
   if (src.kind === "point") {
     const cosA = Math.cos(src.point.coneHalfAngleDeg * Math.PI / 180);
     for (let i = 0; i < count; i++) {
@@ -684,10 +853,74 @@ export function sampleSource(src, rng, cap = Infinity) {
   return out;
 }
 
+// ---- statistics -----------------------------------------------------------------------------------------
+// Every launched ray (one start position with all its wavelengths and branches) is one independent sample. A tally adds
+// up what each sample contributes, so the variance of a sum is known without repeating the run. A block is the
+// n samples of one source in one round; blocks are independent, so their variances add.
+const newTally = () => ({ sum: 0, sample: -1, current: 0, blockSum: 0, blockSquares: 0, variance: 0 });
+function tallyAdd(t, sample, value) {
+  if (t.sample !== sample) { t.blockSquares += t.current * t.current; t.current = 0; t.sample = sample; }
+  t.current += value; t.blockSum += value; t.sum += value;
+}
+const blockVariance = (squares, sum, n) => (n > 1 ? Math.max(0, (squares - sum * sum / n) * n / (n - 1)) : 0);
+function tallyClose(t, n) {
+  t.blockSquares += t.current * t.current;
+  t.variance += blockVariance(t.blockSquares, t.blockSum, n);
+  t.sample = -1; t.current = 0; t.blockSum = 0; t.blockSquares = 0;
+}
+
+// ---- ray paths ------------------------------------------------------------------------------------------
+const MAX_PATH_NODES = 20000, PATHS_RETURNED = 40;
+/** Tree of surface sequences: each ray carries its node, so a path costs one map lookup per surface. */
+function createPathTree() {
+  const root = { parent: null, step: null, children: new Map(), ends: new Map() };
+  const other = { parent: null, step: null, children: null, ends: new Map() };      // paths beyond the size limit
+  let nodes = 1;
+  return {
+    root,
+    child(node, step) {
+      if (node === other) return other;
+      const key = `${step.object},${step.face},${step.event}`;
+      let next = node.children.get(key);
+      if (!next) {
+        if (nodes >= MAX_PATH_NODES) return other;
+        nodes++; node.children.set(key, next = { parent: node, step, children: new Map(), ends: new Map() });
+      }
+      return next;
+    },
+    end(node, type, object, face, fluxW) {
+      const key = `${type},${object},${face}`;
+      const e = node.ends.get(key);
+      if (e) { e.fluxW += fluxW; e.rays++; } else node.ends.set(key, { type, object, face, fluxW, rays: 1 });
+    },
+    list(scene, factor) {
+      const all = [], nameOf = i => (i >= 0 ? scene.objects[i].name : "ambient medium"), faceOf = (i, f) => (f >= 0 ? scene.objects[i].faces[f].name : null);
+      const visit = node => {
+        for (const e of node.ends.values()) all.push({ node, e });
+        for (const next of node.children?.values() || []) visit(next);
+      };
+      visit(root); if (other.ends.size) visit(other);
+      all.sort((a, b) => b.e.fluxW - a.e.fluxW);
+      const shown = all.filter(x => x.node !== other).slice(0, PATHS_RETURNED);
+      const paths = shown.map(({ node, e }) => {
+        const steps = [];
+        for (let n = node; n?.step; n = n.parent) steps.push({ object: nameOf(n.step.object), face: faceOf(n.step.object, n.step.face), event: n.step.event });
+        return { fluxW: e.fluxW * factor, rays: e.rays, steps: steps.reverse(),
+          end: { type: e.type, object: e.type === "absorbed" || e.type === "bulk" ? nameOf(e.object) : null, face: e.type === "absorbed" ? faceOf(e.object, e.face) : null } };
+      });
+      const total = all.reduce((s, x) => s + x.e.fluxW, 0) * factor;
+      return { paths, pathCount: all.length, otherPathsW: Math.max(0, total - paths.reduce((s, p) => s + p.fluxW, 0)) };
+    },
+  };
+}
+
 // ---- full trace -----------------------------------------------------------------------------------------
 /**
  * Trace every source at every wavelength. options.rayCountCap limits rays per source per wavelength (preview).
- * Returns a raytrace3d-result/1 object.
+ * With settings.targetErrorPercent, the whole launch is repeated with new random rays until every map and intensity
+ * total has at most that standard error (or settings.maxRounds is reached); results are the average of the rounds.
+ * Returns a raytrace3d-result/1 object. Its *StdErrW fields are one standard error, or null when the rays are placed on a
+ * regular grid (that error is systematic, not statistical).
  */
 export function traceScene(document, options = {}) {
   const started = Date.now();
@@ -698,12 +931,32 @@ export function traceScene(document, options = {}) {
   const faceStats = new Map();
   const statOf = key => {
     let st = faceStats.get(key);
-    if (!st) faceStats.set(key, st = { incidentW: 0, absorbedW: 0, reflectedW: 0, transmittedW: 0, hits: 0 });
+    if (!st) faceStats.set(key, st = { incidentW: 0, absorbedW: 0, reflectedW: 0, transmittedW: 0, hits: 0, incident: newTally(), absorbed: newTally() });
     return st;
   };
-  const analyses = scene.analyses.map(a => ({ ...a, grid: new Float64Array(a.nx * a.ny), xyz: new Float64Array(3 * a.nx * a.ny), hits: 0 }));
+  const tallies = { absorbed: newTally(), escaped: newTally(), lost: newTally() };
+  const volumeW = new Float64Array(scene.objects.length + 1);               // absorbed inside each solid; last: ambient medium
+  const paths = createPathTree();
+  let sample = -1;
+  const randomised = scene.sources.every(src => src.kind === "area" || (src.kind === "point" ? src.point : src.grid).sampling === "random");
+  const analyses = scene.analyses.map(a => {
+    const size = a.nx * a.ny;
+    return a.kind === "intensity" ? { ...a, grid: new Float64Array(size), hits: 0, tally: newTally() }
+      : { ...a, grid: new Float64Array(size), xyz: new Float64Array(3 * size), hits: 0, tally: newTally(),
+        // per-pixel version of a tally (see newTally)
+        pixel: { sample: new Int32Array(size).fill(-1), current: new Float64Array(size), sum: new Float64Array(size), squares: new Float64Array(size), variance: new Float64Array(size) } };
+  });
+  const maps = analyses.filter(a => a.kind === "irradiance"), intensities = analyses.filter(a => a.kind === "intensity");
+  const depositDirection = (a, d, flux) => {
+    const theta = Math.acos(Math.max(-1, Math.min(1, dot(d, a.axis))));
+    if (theta > a.thetaMax) return;
+    let phi = Math.atan2(dot(d, a.v), dot(d, a.u)); if (phi < 0) phi += 2 * Math.PI;
+    const it = Math.min(a.nx - 1, Math.floor(theta / a.thetaMax * a.nx)), ip = Math.min(a.ny - 1, Math.floor(phi / (2 * Math.PI) * a.ny));
+    a.grid[ip * a.nx + it] += flux; a.hits++;
+    tallyAdd(a.tally, sample, flux);
+  };
   const analysesAt = new Map();
-  for (const a of analyses) {
+  for (const a of maps) {
     const key = `${a.objectId}/${a.face}`;
     analysesAt.set(key, [...(analysesAt.get(key) || []), a]);
   }
@@ -714,6 +967,10 @@ export function traceScene(document, options = {}) {
     const iy = Math.min(a.ny - 1, Math.floor((v - v0) / (v1 - v0) * a.ny));
     const k = iy * a.nx + ix;
     a.grid[k] += flux; a.hits++;
+    tallyAdd(a.tally, sample, flux);
+    const px = a.pixel;
+    if (px.sample[k] !== sample) { px.squares[k] += px.current[k] * px.current[k]; px.current[k] = 0; px.sample[k] = sample; }
+    px.current[k] += flux; px.sum[k] += flux;
     a.xyz[3 * k] += flux * xyz[0]; a.xyz[3 * k + 1] += flux * xyz[1]; a.xyz[3 * k + 2] += flux * xyz[2];
   };
   const totalWeight = scene.wavelengths.reduce((sum, w) => sum + w.weight, 0);
@@ -728,23 +985,35 @@ export function traceScene(document, options = {}) {
   const traceOne = (start, flux0, nTable, tag, show, lambdaNm) => {
     const xyz = cieXYZ(lambdaNm);                      // for true-colour irradiance maps
     totals.emittedW += flux0; totals.raysTraced++;
-    if (onProgress && totals.raysTraced % 500 === 0 && Date.now() - lastProgress > 200) { lastProgress = Date.now(); onProgress(Math.min(1, totals.raysTraced / planned)); }
+    if (onProgress && totals.raysTraced % 500 === 0 && Date.now() - lastProgress > 200) { lastProgress = Date.now(); onProgress(Math.min(1, totals.raysTraced / (planned * expectedRounds))); }
     const newPoly = (p, fluxW) => { const poly = { ...tag, fluxW, points: [p] }; display.push(poly); displayPoints++; return poly; };
     const threshold = flux0 * s.fluxThreshold;
-    const stack = [{ p: start.p, d: start.d, flux: flux0, inside: -1, depth: 0, poly: show && displayPoints < MAX_DISPLAY_POINTS ? newPoly(start.p, flux0) : null }];
+    const stack = [{ p: start.p, d: start.d, flux: flux0, inside: -1, depth: 0, node: paths.root, poly: show && displayPoints < MAX_DISPLAY_POINTS ? newPoly(start.p, flux0) : null }];
     while (stack.length) {
       const ray = stack.pop();
-      const step = stepRay(scene, ray.p, ray.d, ray.inside, nTable);
+      const step = stepRay(scene, ray.p, ray.d, ray.inside, nTable, rng);
       if (!step) {
-        totals.escapedW += ray.flux;
+        // The way out is not attenuated, even in an absorbing ambient medium: it has no defined length.
+        totals.escapedW += ray.flux; tallyAdd(tallies.escaped, sample, ray.flux);
+        paths.end(ray.node, "escaped", -1, -1, ray.flux);
+        for (const a of intensities) depositDirection(a, ray.d, ray.flux);
         if (ray.poly) { ray.poly.points.push(add(ray.p, scale(ray.d, escapeLength))); displayPoints++; }
         continue;
       }
       totals.segments++;
       if (ray.poly) { ray.poly.points.push(step.point); displayPoints++; }
+      const alpha = nTable.alpha ? (ray.inside >= 0 ? nTable.alpha.objects[ray.inside] : nTable.alpha.ambient) : 0;
+      if (alpha > 0) {
+        const path = sub(step.point, ray.p), left = ray.flux * Math.exp(-alpha * Math.sqrt(dot(path, path))), taken = ray.flux - left;
+        totals.absorbedW += taken; tallyAdd(tallies.absorbed, sample, taken);
+        const medium = ray.inside >= 0 ? scene.objects[ray.inside].first : -1;
+        volumeW[medium >= 0 ? medium : scene.objects.length] += taken;
+        paths.end(ray.node, "bulk", medium, -1, taken);
+        ray.flux = left;
+      }
       const key = `${step.object.id}/${step.face.name}`;
-      const stat = statOf(key);
-      stat.incidentW += ray.flux; stat.hits++;
+      const stat = statOf(key), faceIndex = step.object.faces.indexOf(step.face);
+      stat.incidentW += ray.flux; stat.hits++; tallyAdd(stat.incident, sample, ray.flux);
       for (const a of analysesAt.get(key) || []) deposit(a, step.uv, ray.flux, xyz);
       let branches = step.branches;
       if (s.rayHandling === "monteCarlo") {
@@ -756,14 +1025,22 @@ export function traceScene(document, options = {}) {
       let continued = false;
       for (const b of ordered) {
         const f = ray.flux * b.fraction;
-        if (b.kind === "absorb") { totals.absorbedW += f; stat.absorbedW += f; continue; }
+        if (b.kind === "absorb") {
+          totals.absorbedW += f; stat.absorbedW += f; tallyAdd(tallies.absorbed, sample, f); tallyAdd(stat.absorbed, sample, f);
+          paths.end(ray.node, "absorbed", step.object.first, faceIndex, f);
+          continue;
+        }
         stat[b.kind === "reflect" ? "reflectedW" : "transmittedW"] += f;
-        if (f < threshold || ray.depth + 1 >= s.maxIntersections) { totals.lostW += f; continue; }
+        const node = paths.child(ray.node, { object: step.object.first, face: faceIndex, event: b.kind });
+        if (f < threshold || ray.depth + 1 >= s.maxIntersections) {
+          totals.lostW += f; tallyAdd(tallies.lost, sample, f); paths.end(node, "lost", -1, -1, f);
+          continue;
+        }
         let poly = null;
         if (ray.poly && displayPoints < MAX_DISPLAY_POINTS) {
           if (!continued) { poly = ray.poly; continued = true; } else poly = newPoly(step.point, f);
         }
-        stack.push({ p: step.point, d: b.d, flux: f, inside: b.inside, depth: ray.depth + 1, poly });
+        stack.push({ p: step.point, d: b.d, flux: f, inside: b.inside, depth: ray.depth + 1, node, poly });
       }
     }
   };
@@ -774,55 +1051,100 @@ export function traceScene(document, options = {}) {
   let lastProgress = Date.now();
 
   const spectra = [];
-  for (const src of scene.sources) {
+  // One round launches every source once; see settings.targetErrorPercent above.
+  const target = randomised && options.rayCountCap === undefined ? s.targetError : 0;
+  const closeBlock = n => {
+    for (const t of [...Object.values(tallies), ...analyses.map(a => a.tally)]) tallyClose(t, n);
+    for (const st of faceStats.values()) { tallyClose(st.incident, n); tallyClose(st.absorbed, n); }
+    for (const { pixel: px } of maps) for (let k = 0; k < px.sum.length; k++) {
+      if (px.sample[k] < 0) continue;
+      px.variance[k] += blockVariance(px.squares[k] + px.current[k] * px.current[k], px.sum[k], n);
+      px.sample[k] = -1; px.current[k] = px.sum[k] = px.squares[k] = 0;
+    }
+  };
+  /** Largest relative standard error among the maps' and intensities' totals (without any: absorbed and escaped). */
+  const worstError = () => {
+    const watched = (analyses.length ? analyses.map(a => a.tally) : [tallies.absorbed, tallies.escaped]).filter(t => t.sum > 0);
+    return watched.reduce((worst, t) => Math.max(worst, Math.sqrt(t.variance) / t.sum), 0);
+  };
+  let rounds = 0, expectedRounds = 1, reached = null;
+  for (;;) {
+    rounds++;
+    for (const src of scene.sources) launch(src, rounds === 1);
+    if (!(target > 0)) break;
+    const error = worstError();
+    reached = error <= target;
+    if (reached || rounds >= s.maxRounds) break;
+    expectedRounds = Math.min(s.maxRounds, Math.max(rounds + 1, Math.ceil(rounds * (error / target) ** 2)));
+  }
+  if (reached === false) scene.warnings.push(`The requested accuracy (${s.targetError * 100} %) was not reached in ${rounds} rounds. Raise the rays per source or the maximum rounds.`);
+
+  function launch(src, first) {
     const starts = sampleSource(src, rng, options.rayCountCap ?? Infinity);
-    raysPerSource.push({ id: src.id, rays: starts.length });
-    const stride = s.displayRays > 0 ? Math.max(1, Math.ceil(starts.length / s.displayRays)) : Infinity;
+    if (first) raysPerSource.push({ id: src.id, rays: starts.length });
+    const stride = first && s.displayRays > 0 ? Math.max(1, Math.ceil(starts.length / s.displayRays)) : Infinity;
     if (src.spectrum) {
       // Continuous spectrum: each ray draws its own wavelength (probability ∝ spectral power, equal flux per ray).
       const id = `${src.id}:spectrum`;
-      spectra.push({ id, label: `${src.name}: ${src.spectrum.description}`, lambdaNm: null, weight: null, color: null,
+      if (first) spectra.push({ id, label: `${src.name}: ${src.spectrum.description}`, lambdaNm: null, weight: null, color: null,
         spectrum: { kind: src.spectrum.kind, minNm: src.spectrum.minNm, maxNm: src.spectrum.maxNm } });
       const flux0 = src.powerW / starts.length;
-      if (!(flux0 > 0)) continue;
+      if (!(flux0 > 0)) return;
       starts.forEach((start, i) => {
+        sample++;
         const lambdaNm = src.spectrum.sample(rng());
         traceOne(start, flux0, indexTable(scene, lambdaNm), { wavelength: id, lambdaNm, color: wavelengthColor(lambdaNm) }, i % stride === 0, lambdaNm);
       });
-      continue;
+      closeBlock(starts.length);
+      return;
     }
     starts.forEach((start, i) => {
+      sample++;
       scene.wavelengths.forEach((w, li) => {
         const flux0 = src.powerW * (w.weight / totalWeight) / starts.length;
         if (flux0 > 0) traceOne(start, flux0, scene.indices[li], { wavelength: w.id }, i % stride === 0, w.lambdaNm);
       });
     });
+    closeBlock(starts.length);
   }
 
-  const zero = { incidentW: 0, absorbedW: 0, reflectedW: 0, transmittedW: 0, hits: 0 };
+  // Average over the rounds (a factor of exactly 1 for a single round).
+  const perRound = 1 / rounds;
+  const stdErr = t => (randomised && t ? Math.sqrt(t.variance) * perRound : null);
+  for (const key of ["emittedW", "absorbedW", "escapedW", "lostW"]) totals[key] *= perRound;
+  Object.assign(totals, { absorbedStdErrW: stdErr(tallies.absorbed), escapedStdErrW: stdErr(tallies.escaped), lostStdErrW: stdErr(tallies.lost) });
+  for (const a of analyses) { for (let k = 0; k < a.grid.length; k++) a.grid[k] *= perRound; if (a.xyz) for (let k = 0; k < a.xyz.length; k++) a.xyz[k] *= perRound; }
+  const faceReport = st => (st ? { incidentW: st.incidentW * perRound, absorbedW: st.absorbedW * perRound, reflectedW: st.reflectedW * perRound, transmittedW: st.transmittedW * perRound,
+    hits: st.hits, incidentStdErrW: stdErr(st.incident), absorbedStdErrW: stdErr(st.absorbed) }
+    : { incidentW: 0, absorbedW: 0, reflectedW: 0, transmittedW: 0, hits: 0, incidentStdErrW: randomised ? 0 : null, absorbedStdErrW: randomised ? 0 : null });
   return {
     schema: "raytrace3d-result/1",
     solver: "browser (trace3d.js)",
     rayHandling: s.rayHandling,
     rayCountCap: Number.isFinite(options.rayCountCap) ? options.rayCountCap : null,
     raysPerSource,
+    rounds, targetError: target || null, targetReached: reached,
     totals,
     wavelengths: [...(scene.sources.some(src => !src.spectrum) ? scene.wavelengths.map(({ id, label, lambdaNm, weight, color }) => ({ id, label, lambdaNm, weight, color })) : []), ...spectra],
-    objects: scene.objects.map(o => ({ id: o.id, name: o.name,
-      faces: Object.fromEntries(o.faces.map(f => [f.name, { ...(faceStats.get(`${o.id}/${f.name}`) || zero) }])) })),
+    objects: scene.objects.filter(o => o.index === o.first).map(o => ({ id: o.id, name: o.name, volumeAbsorbedW: volumeW[o.index] * perRound,
+      faces: Object.fromEntries(o.faces.map(f => [f.name, faceReport(faceStats.get(`${o.id}/${f.name}`))])) })),
+    ambientAbsorbedW: volumeW[scene.objects.length] * perRound,
+    ...paths.list(scene, perRound),
     analyses: analyses.map(a => {
+      if (a.kind === "intensity") return intensityResult(a, stdErr(a.tally));
       const [u0, u1, v0, v1] = a.extent;
       const du = (u1 - u0) / a.nx, dv = (v1 - v0) / a.ny, area = du * dv;
-      let totalW = 0, peak = 0, cu = 0, cv = 0;
+      let totalW = 0, peak = 0, peakAt = -1, cu = 0, cv = 0;
       const wPerMm2 = new Array(a.grid.length);
       for (let iy = 0; iy < a.ny; iy++) for (let ix = 0; ix < a.nx; ix++) {
         const flux = a.grid[iy * a.nx + ix];
         wPerMm2[iy * a.nx + ix] = flux / area;
-        totalW += flux; peak = Math.max(peak, flux / area);
+        totalW += flux; if (flux / area > peak) { peak = flux / area; peakAt = iy * a.nx + ix; }
         cu += flux * (u0 + (ix + 0.5) * du); cv += flux * (v0 + (iy + 0.5) * dv);
       }
       return { id: a.id, name: a.name, kind: a.kind, object: a.objectId, face: a.face, display: a.display, pixels: [a.nx, a.ny], extentMm: a.extent,
-        wPerMm2, totalW, peakWPerMm2: peak, centroidMm: totalW > 0 ? [cu / totalW, cv / totalW] : null, hits: a.hits,
+        wPerMm2, totalW, totalStdErrW: stdErr(a.tally), peakWPerMm2: peak,
+        peakStdErrWPerMm2: randomised ? (peakAt >= 0 ? Math.sqrt(a.pixel.variance[peakAt]) * perRound / area : 0) : null, centroidMm: totalW > 0 ? [cu / totalW, cv / totalW] : null, hits: a.hits,
         // CIE XYZ per pixel (flux × colour-matching function, summed; 3 values per pixel, row-major) for true-colour display
         xyz: Array.from(a.xyz, v => v / area) };
     }),
@@ -832,10 +1154,43 @@ export function traceScene(document, options = {}) {
   };
 }
 
+/**
+ * Far-field result: wPerSr per direction bin (row = azimuth about the axis, column = polar angle), its average over
+ * azimuth, and the half angle where that average first falls to half of its maximum (null if it never does).
+ */
+function intensityResult(a, totalStdErrW) {
+  const dTheta = a.thetaMax / a.nx, dPhi = 2 * Math.PI / a.ny;
+  const solidAngle = it => dPhi * (Math.cos(it * dTheta) - Math.cos((it + 1) * dTheta));
+  const wPerSr = new Array(a.grid.length), profile = new Array(a.nx).fill(0);
+  let totalW = 0, peak = 0;
+  for (let ip = 0; ip < a.ny; ip++) for (let it = 0; it < a.nx; it++) {
+    const k = ip * a.nx + it;
+    wPerSr[k] = a.grid[k] / solidAngle(it); totalW += a.grid[k]; peak = Math.max(peak, wPerSr[k]);
+    profile[it] += wPerSr[k] / a.ny;
+  }
+  const deg = 180 / Math.PI, top = Math.max(...profile), from = profile.indexOf(top);
+  let half = null;
+  for (let it = from + 1; it < a.nx && top > 0; it++) if (profile[it] <= top / 2) {
+    const f = (profile[it - 1] - top / 2) / (profile[it - 1] - profile[it]);
+    half = (it - 0.5 + f) * dTheta * deg; break;
+  }
+  return { id: a.id, name: a.name, kind: "intensity", axis: a.axis, thetaMaxDeg: a.thetaMax * deg, bins: [a.nx, a.ny], wPerSr, profileWPerSr: profile,
+    totalW, totalStdErrW, peakWPerSr: peak, halfAngleDeg: half, hits: a.hits };
+}
+
 /** Triangles of every face in world coordinates, for the viewer: [{ objectId, face, positions, normals }]. */
 export function tessellateScene(scene) {
   const meshes = [];
   for (const o of scene.objects) for (const face of o.faces) {
+    if (o.mesh) {                                                              // imported parts can be large: fill the arrays directly
+      const { P, I, N, corner } = o.mesh, count = face.members.length, positions = new Float32Array(count * 9), normals = new Float32Array(count * 9);
+      face.members.forEach((t, j) => { for (let c = 0; c < 3; c++) {
+        const q = 3 * I[3 * t + c], at = 9 * t + 3 * c, p = [P[q], P[q + 1], P[q + 2]], n = corner ? [corner[at], corner[at + 1], corner[at + 2]] : [N[3 * t], N[3 * t + 1], N[3 * t + 2]];
+        for (let i = 0; i < 3; i++) { positions[9 * j + 3 * c + i] = dot(o.R[i], p) + o.position[i]; normals[9 * j + 3 * c + i] = dot(o.R[i], n); }
+      } });
+      meshes.push({ objectId: o.id, objectIndex: o.index, face: face.name, property: o.propertyOf(face.name), solid: o.solid, skipped: o.skipped, positions, normals });
+      continue;
+    }
     const tris = face.tess();
     const positions = new Float32Array(tris.length * 9), normals = new Float32Array(tris.length * 9);
     let k = 0;
@@ -843,7 +1198,7 @@ export function tessellateScene(scene) {
       const p = add(mul(o.R, v.p), o.position), n = mul(o.R, v.n);
       positions.set(p, k); normals.set(n, k); k += 3;
     }
-    meshes.push({ objectId: o.id, objectIndex: o.index, face: face.name, property: o.propertyOf(face.name), solid: o.solid, positions, normals });
+    meshes.push({ objectId: o.id, objectIndex: o.index, face: face.name, property: o.propertyOf(face.name), solid: o.solid, skipped: o.skipped, positions, normals });
   }
   return meshes;
 }

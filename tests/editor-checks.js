@@ -1,6 +1,9 @@
 // Editor wiring checks: drive package.js the way the model editor does (tree menus, insertions,
 // reference dropdowns, schema validation) without clicking. Run by tests/run.html.
-import { createApplicationPackage } from "../package.js";
+import { createApplicationPackage, withDefaultReferences } from "../package.js";
+import { traceScene } from "../js/trace3d.js";
+import { buildMesh } from "../js/mesh3d.js";
+import { assignSurfaces, attachMesh, optionsFor } from "../js/surfaces3d.js";
 import { configureModelSchema } from "../../../platform/model-rust/js/api.js";
 
 const base = new URL("../", import.meta.url);
@@ -65,9 +68,23 @@ export async function runEditorChecks(check) {
   const plate = plans3.insertionForAction("add-plate", objects)?.item;
   check("3D objects menu and templates", objectMenu.includes("Add Lens") && lens?.kind === "lens" && lens?.lens?.diameter === 25
     && typeof lens.id === "string" && plate?.kind === "plate", { objectMenu, lens, plate });
+  // A new solid or map must trace at once: it starts with a real material / detector of this project.
+  const glassIds = splitter.model.materials.map(m => m.id).filter(id => id !== splitter.model.settings.ambientMaterial);
+  const withGlass = structuredClone(splitter);
+  withGlass.model.materials.push({ id: "glass-x", name: "Glass", formula: "constant", n: 1.5 });
+  const newLens = withDefaultReferences({ kind: "lens", material: "" }, withGlass), newMap = withDefaultReferences({ kind: "irradiance", object: "" }, splitter);
+  check("new objects and maps get usable defaults", newLens.material === (glassIds[0] || "glass-x")
+    && splitter.model.objects.some(o => o.id === newMap.object && o.kind === "plate") && lens.material === (glassIds[0] || ""), { newLens, newMap, inserted: lens.material, glassIds });
   const mirrorProp = plans3.insertionForAction("add-prop-mirror", plans3.menuTarget(null, ["model", "surfaceProperties"]))?.item;
   const pointSource = plans3.insertionForAction("add-point-source", plans3.menuTarget(null, ["model", "sources"]))?.item;
   const irr = plans3.insertionForAction("add-irradiance", plans3.menuTarget(null, ["model", "analyses"]))?.item;
+  const far = plans3.insertionForAction("add-intensity", plans3.menuTarget(null, ["model", "analyses"]))?.item;
+  const withFar = structuredClone(splitter);
+  withFar.model.analyses.push(far); withFar.raytraceResult = { format: "raytrace3d-saved/1" };
+  withFar.model.settings.targetErrorPercent = 1; withFar.model.materials[0].k = 0;
+  configureModelSchema(pkg3.modelSchema, pkg3.schemaDocuments || []);
+  const farIssues = await pkg3.validateDocument({ value: withFar }), farList = Array.isArray(farIssues) ? farIssues : farIssues?.errors || farIssues?.issues || [];
+  check("far field template and new optional fields validate", far?.kind === "intensity" && far.intensity.bins.length === 2 && farList.length === 0, { far, issues: farList.slice(0, 5) });
   check("3D surface property / source / analysis templates", mirrorProp?.kind === "mirror" && pointSource?.point?.coneHalfAngleDeg === 10
     && irr?.kind === "irradiance", { mirrorProp, pointSource, irr });
   const lib3 = plans3.insertionForAction("add-library-material:N-BK7", plans3.menuTarget(null, ["model", "materials"]))?.item;
@@ -93,10 +110,44 @@ export async function runEditorChecks(check) {
     { modelFormat: created.modelFormat, schema: created["x-fullmeta-schema"] });
 
   configureModelSchema(pkg3.modelSchema, pkg3.schemaDocuments || []);
-  for (const path of ["examples/raytrace3d_singlet/raytrace_model.json", "examples/raytrace3d_parabolic_mirror/raytrace_model.json", "examples/raytrace3d_sunlight_prism/raytrace_model.json",
+  // Every object, property, source and map in the menus validates and traces as soon as it is added (a CAD part needs its file first).
+  {
+    const start = { ...structuredClone(splitter), model: { ...structuredClone(splitter.model), objects: [], analyses: [] } }, problems = [];
+    start.model.materials.push({ id: "glass-x", name: "Glass", formula: "constant", n: 1.5 });
+    for (const collection of ["objects", "surfaceProperties", "sources", "analyses"]) {
+      const target = plans3.menuTarget(null, ["model", collection]);
+      for (const { action, label } of plans3.menuEntries(target).filter(entry => entry.action)) {
+        const model = structuredClone(start), item = withDefaultReferences(structuredClone(plans3.insertionForAction(action, target).item), start);
+        if (item.kind === "irradiance") item.object = "t";
+        if (collection === "surfaceProperties") model.model.objects.push({ id: "t", name: "T", kind: "block", position: [0, 0, 0], rotationDeg: [0, 0, 0], material: "glass-x", surfaceProperty: item.id, block: { size: [5, 5, 5] } });
+        if (collection === "analyses") { model.model.objects.push({ id: "t", name: "T", kind: "plate", position: [0, 0, 5], rotationDeg: [0, 0, 0], plate: { shape: "circle", diameter: 5 } }); }
+        model.model[collection].push(item);
+        const issues = await pkg3.validateDocument({ value: model }), list = Array.isArray(issues) ? issues : issues?.errors || issues?.issues || [];
+        let warnings; try { warnings = traceScene(model, { rayCountCap: 50 }).warnings; } catch (error) { warnings = [String(error)]; }
+        if (item.kind === "mesh") warnings = warnings.filter(w => !w.includes("choose its CAD file"));
+        if (list.length || warnings.length) problems.push({ label, issues: list.slice(0, 2), warnings });
+      }
+    }
+    check("every menu item works when added", problems.length === 0, { problems });
+  }
+  // The Surfaces box: presets are added once, "same as object" removes the override, unused CAD data is dropped, options can be undone.
+  {
+    const doc = structuredClone(splitter), before = JSON.stringify(doc.model.objects[0]), n = doc.model.surfaceProperties.length;
+    assignSurfaces(doc.model, 0, ["front"], "preset:white"); assignSurfaces(doc.model, 1, ["front"], "preset:white");
+    const added = doc.model.surfaceProperties.length - n, used = doc.model.objects[0].faceProperties.front;
+    assignSurfaces(doc.model, 0, ["front"], "");
+    doc.model.objects.push({ id: "p", kind: "mesh", mesh: { meshId: "" } });
+    const tetra = k => buildMesh(`t${k}`, [0, 0, 0, 0, 1, 0, k, 0, 0, 0, 0, 0, k, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 0, k, 0, 0, 0, 1, 0, 0, 0, 1]), at = doc.model.objects.length - 1;
+    attachMesh(doc, at, tetra(1)); const second = attachMesh(doc, at, tetra(2));
+    const options = Object.entries({ materials: doc.model.materials[0], surfaceProperties: { kind: "mirror" }, objects: { kind: "lens", lens: {} }, sources: { kind: "grid", grid: {} }, analyses: { kind: "irradiance" }, settings: {} })
+      .every(([kind, item]) => { const was = JSON.stringify(item); optionsFor(kind, item).forEach((_, i) => { optionsFor(kind, item)[i].toggle(item); }); const full = optionsFor(kind, item).every(o => o.present); optionsFor(kind, item).forEach((_, i) => optionsFor(kind, item)[i].toggle(item)); return full && JSON.stringify(item) === was; });
+    check("surface assignment and optional settings", added === 1 && used === "white" && JSON.stringify(doc.model.objects[0]) === before && Object.keys(doc.raytraceMeshes).join() === second && options, { added, used, meshes: Object.keys(doc.raytraceMeshes), options });
+  }
+  for (const path of ["examples/raytrace3d_solar_cpc/raytrace_model.json", "examples/raytrace3d_fresnel_cpc/raytrace_model.json", "examples/raytrace3d_cad_light_guide/raytrace_model.json", "examples/raytrace3d_singlet/raytrace_model.json", "examples/raytrace3d_parabolic_mirror/raytrace_model.json", "examples/raytrace3d_sunlight_prism/raytrace_model.json",
     "examples/raytrace3d_beam_splitter/raytrace_model.json", "templates/nonseq-3d.json"]) {
     const issues = await pkg3.validateDocument({ value: await getJson(path) });
     const list = Array.isArray(issues) ? issues : issues?.errors || issues?.issues || [];
-    check(`schema validation: ${path}`, list.length === 0, { issues: list.slice(0, 5) });
+    const { warnings } = traceScene(await getJson(path), { rayCountCap: 100 });
+    check(`schema validation and clean trace: ${path}`, list.length === 0 && warnings.length === 0, { issues: list.slice(0, 5), warnings });
   }
 }

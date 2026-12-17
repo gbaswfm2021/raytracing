@@ -59,6 +59,23 @@ export function createViewer() {
   const camera = { yaw: -0.85, pitch: 0.38, zoom: 1, pan: [0, 0, 0] };
   let lastBounds = null;
 
+  // Solids change rarely: their buffers stay on the graphics card, one colour per mesh.
+  const stored = new WeakMap();
+  function drawSolid(m) {
+    let b = stored.get(m.positions);
+    if (!b) {
+      b = { pos: gl.createBuffer(), normal: gl.createBuffer() };
+      gl.bindBuffer(gl.ARRAY_BUFFER, b.pos); gl.bufferData(gl.ARRAY_BUFFER, m.positions, gl.STATIC_DRAW);
+      gl.bindBuffer(gl.ARRAY_BUFFER, b.normal); gl.bufferData(gl.ARRAY_BUFFER, m.normals, gl.STATIC_DRAW);
+      stored.set(m.positions, b);
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, b.pos); gl.vertexAttribPointer(loc.pos, 3, gl.FLOAT, false, 0, 0); gl.enableVertexAttribArray(loc.pos);
+    gl.bindBuffer(gl.ARRAY_BUFFER, b.normal); gl.vertexAttribPointer(loc.normal, 3, gl.FLOAT, false, 0, 0); gl.enableVertexAttribArray(loc.normal);
+    gl.disableVertexAttribArray(loc.color); gl.vertexAttrib4f(loc.color, ...m.rgba);
+    gl.uniform1f(loc.lit, 1);
+    gl.drawArrays(gl.TRIANGLES, 0, m.positions.length / 3);
+  }
+
   function draw(positions, normals, colors, mode, count, lit) {
     if (!count) return;
     gl.bindBuffer(gl.ARRAY_BUFFER, buffers.pos); gl.bufferData(gl.ARRAY_BUFFER, positions, gl.DYNAMIC_DRAW);
@@ -116,12 +133,7 @@ export function createViewer() {
     const dist2 = m => { const c = m.center; return (c[0] - eye[0]) ** 2 + (c[1] - eye[1]) ** 2 + (c[2] - eye[2]) ** 2; };
     const sorted = [...meshes].sort((a, b) => dist2(b) - dist2(a));
     gl.depthMask(false);
-    for (const m of sorted) {
-      const count = m.positions.length / 3;
-      const colors = new Float32Array(count * 4);
-      for (let i = 0; i < count; i++) colors.set(m.rgba, i * 4);
-      draw(m.positions, m.normals, colors, gl.TRIANGLES, count, true);
-    }
+    for (const m of sorted) if (m.positions.length) drawSolid(m);
     gl.depthMask(true);
     return canvas;
   }

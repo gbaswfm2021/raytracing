@@ -105,10 +105,26 @@ Workspace → Create project → profile "3D non-sequential".
 | `js/trace3d.js` | Engine: exact analytic faces (conic caps, cylinders, planes, spheres, convex polygons for prisms), continuous source spectra (blackbody / table, per-ray wavelength) and beam divergence, object placement (position + rotation X→Y→Z), Fresnel / mirror / absorber / A-R-T table surfaces, split or Monte Carlo ray handling, seeded RNG (xoshiro128**), irradiance maps, flux report |
 | `js/trace3d-worker.js` | Runs the engine in a background worker |
 | `js/view3d.js` | Self-contained WebGL viewer: semi-transparent shaded solids, rays coloured by wavelength (opacity by flux), orbit / pan / zoom |
+| `js/shapes3d.js` | Exact faces of CPCs, Fresnel lenses, aspheres, curved mirrors and turned profiles |
+| `js/mesh3d.js` | CAD parts: STL / OBJ reading, splitting into surfaces, fast ray intersection |
+| `js/scatter3d.js` | Surface scatter: Lambertian, Gaussian, ABg |
+| `js/surfaces3d.js` | Surfaces box (property per surface, file chooser) and More settings buttons |
+| `js/saved-result.js` | Keeps the latest full trace in the project (`raytraceResult`), tied to the model it belongs to |
+| `js/export3d.js` | CSV export: report (totals, flux, paths), irradiance maps, far field |
+| `js/guide3d.js` | Getting-started checklist on the project page |
 | `js/app3d.js` | Editor integration: live preview (capped ray count) and full traces in separate workers (progress, Cancel), click-to-select, results panel with irradiance maps (power or true colour) and flux report |
 | `js/layout.js` | Editor layout (app-side, platform untouched): Settings in its own resizable column next to the tree, results panel under the graphics (resized by the platform splitter). Check: `tests/ui-layout.html` |
 | `js/spectra.js` | Blackbody / tabulated spectra (sampling for 3D, weighted bins for 2D), CIE 1931 colour matching → sRGB |
 | `templates/nonseq-3d.json` | Starting 3D project |
+
+**CAD parts and surfaces:** right-click Objects → Import CAD part, choose an STL or OBJ file, then click any surface in the 3D
+view and pick its property. Every other object works the same way. Ready-made projects: `raytrace3d_solar_cpc`,
+`raytrace3d_fresnel_cpc`, `raytrace3d_cad_light_guide`.
+
+**What a full trace reports (2.1.0):** irradiance maps (W/mm², power or true colour), far-field intensity (W/sr by
+direction), the flux at every face, absorption inside materials (from k or a data-sheet transmittance table), and the
+strongest light paths. Values carry one standard error when rays are placed at random; *Trace settings → Accuracy wanted*
+repeats the trace until the map totals are that accurate. The latest full trace is kept in the project file.
 
 Samples: `raytrace3d_singlet` (the Stage 1 singlet as a solid, with a detector at focus), `raytrace3d_parabolic_mirror`, `raytrace3d_sunlight_prism` (sunlight → rainbow),
 `raytrace3d_beam_splitter`. Conventions: mm, optical axis +z, every watt ends up absorbed, escaped or lost

@@ -64,7 +64,11 @@
         "analyses": { "type": "array", "title": "Analyses", "items": { "$ref": "#/$defs/analysis" }, "default": [] },
         "settings": { "$ref": "#/$defs/settings" }
       }
-    }
+    },
+    "raytraceResult": { "type": "object", "title": "Saved result", "readOnly": true,
+      "description": "Latest full trace (raytrace3d-saved/1), written by Run full trace. Removing it loses no inputs." },
+    "raytraceMeshes": { "type": "object", "title": "Imported CAD parts", "readOnly": true,
+      "description": "Triangle data (raytrace-mesh/1) of imported STL and OBJ files by ID. Objects of kind mesh refer to it." }
   },
   "$defs": {
     "vector3": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
@@ -81,6 +85,14 @@
         "A": { "type": "number", "title": "Cauchy A" },
         "B": { "type": "array", "title": "Coefficients B", "items": { "type": "number" } },
         "C": { "type": "array", "title": "Coefficients C", "items": { "type": "number" } },
+        "k": { "type": "number", "title": "Extinction coefficient k", "minimum": 0,
+          "description": "Absorption inside the material: 4πk/λ per unit length. 0 or empty = perfectly clear. Not used when an internal-transmittance table is given." },
+        "internalTransmittance": { "type": "object", "title": "Internal transmittance (data sheet)",
+          "description": "Absorption from a glass or plastic data sheet. Replaces k.",
+          "properties": {
+            "thicknessMm": { "type": "number", "title": "Sample thickness (mm)", "exclusiveMinimum": 0 },
+            "points": { "type": "array", "title": "Table [nm, transmittance 0–1]", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 } }
+          } },
         "validRangeUm": { "type": "array", "title": "Valid range (µm)", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
         "reference": { "type": "string", "title": "Data source" }
       }
@@ -104,11 +116,19 @@
       "properties": {
         "id": { "type": "string", "title": "ID", "x-fullmeta-generated": true },
         "name": { "type": "string", "title": "Name", "default": "Surface property" },
-        "kind": { "type": "string", "title": "Kind", "enum": ["fresnel", "mirror", "absorber", "table"], "default": "fresnel",
+        "kind": { "type": "string", "title": "Kind", "enum": ["fresnel", "mirror", "absorber", "table", "coating"], "default": "fresnel",
           "description": "fresnel: uncoated dielectric (unpolarised Fresnel R/T, total internal reflection). mirror: specular reflectance R, the rest absorbed. absorber: absorbs all. table: fixed absorptance A, specular reflectance R and transmittance T (A + R + T = 1)." },
         "reflectance": { "type": "number", "title": "Reflectance R", "minimum": 0, "maximum": 1 },
         "absorptance": { "type": "number", "title": "Absorptance A", "minimum": 0, "maximum": 1 },
-        "transmittance": { "type": "number", "title": "Transmittance T", "minimum": 0, "maximum": 1 }
+        "transmittance": { "type": "number", "title": "Transmittance T", "minimum": 0, "maximum": 1 },
+        "coating": { "type": "object", "title": "Coating data", "description": "Measured or designed R and T. Values between the rows are interpolated; what is missing from 1 is absorbed.",
+          "properties": { "points": { "type": "array", "title": "Rows [nm, angle (deg), R, T]", "items": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 } } } },
+        "scatter": { "type": "object", "title": "Scatter", "description": "Spreads the light this surface reflects or transmits. lambertian: fully diffuse (white paint). gaussian: small random tilts (slope error, haze). abg: Harvey BSDF = A/(B + |β − β0|^g), the rest stays specular.",
+          "properties": {
+            "model": { "type": "string", "title": "Model", "enum": ["none", "lambertian", "gaussian", "abg"], "default": "none" },
+            "sigmaDeg": { "type": "number", "title": "Gaussian: standard deviation of the light direction (deg)", "minimum": 0 },
+            "A": { "type": "number", "title": "ABg: A", "minimum": 0 }, "B": { "type": "number", "title": "ABg: B", "exclusiveMinimum": 0 }, "g": { "type": "number", "title": "ABg: g", "minimum": 0 }
+          } }
       }
     },
     "object": {
@@ -118,7 +138,7 @@
       "properties": {
         "id": { "type": "string", "title": "ID", "x-fullmeta-generated": true },
         "name": { "type": "string", "title": "Name", "default": "Object" },
-        "kind": { "type": "string", "title": "Kind", "enum": ["lens", "block", "cylinder", "sphere", "prism", "plate"], "readOnly": true },
+        "kind": { "type": "string", "title": "Kind", "enum": ["lens", "block", "cylinder", "sphere", "prism", "plate", "dish", "cpc", "fresnel", "revolved", "mesh"], "readOnly": true },
         "position": { "$ref": "#/$defs/vector3", "title": "Position x, y, z (mm)", "default": [0, 0, 0] },
         "rotationDeg": { "$ref": "#/$defs/vector3", "title": "Rotation about x, y, z (deg)", "default": [0, 0, 0],
           "description": "Applied about the object's origin: first x, then y, then z." },
@@ -128,8 +148,8 @@
           "description": "Empty: Fresnel for solids, absorber for plates.",
           "x-fullmeta-modelReference": { "scope": "model", "targetPath": ["model", "surfaceProperties"], "targetProperty": "id", "targetLabel": "surface property", "emptyChoiceLabel": "Default" } },
         "faceProperties": {
-          "type": "object", "title": "Face overrides",
-          "description": "Surface property per face. Lens: front, back, edge. Block: front, back, left, right, bottom, top. Cylinder: front, back, side. Sphere: surface. Prism: entrance, exit, base, top, bottom. Plate: front.",
+          "type": "object", "title": "Surfaces with their own property",
+          "description": "Shown and changed in the Surfaces box above.",
           "properties": {
             "front": { "$ref": "#/$defs/faceReference", "title": "front" }, "back": { "$ref": "#/$defs/faceReference", "title": "back" },
             "edge": { "$ref": "#/$defs/faceReference", "title": "edge" }, "side": { "$ref": "#/$defs/faceReference", "title": "side" },
@@ -138,7 +158,7 @@
             "surface": { "$ref": "#/$defs/faceReference", "title": "surface" },
             "entrance": { "$ref": "#/$defs/faceReference", "title": "entrance" }, "exit": { "$ref": "#/$defs/faceReference", "title": "exit" },
             "base": { "$ref": "#/$defs/faceReference", "title": "base" }
-          }
+          }, "additionalProperties": { "type": "string" }
         },
         "lens": {
           "type": "object", "title": "Lens",
@@ -146,6 +166,8 @@
           "properties": {
             "radius1": { "type": "number", "title": "Front radius (mm)" }, "conic1": { "type": "number", "title": "Front conic k" },
             "radius2": { "type": "number", "title": "Back radius (mm)" }, "conic2": { "type": "number", "title": "Back conic k" },
+            "asphere1": { "type": "array", "title": "Front aspheric terms A4, A6, A8, …", "items": { "type": "number" }, "description": "Added to the conic sag: A4 r⁴ + A6 r⁶ + … (lengths in mm)." },
+            "asphere2": { "type": "array", "title": "Back aspheric terms A4, A6, A8, …", "items": { "type": "number" } },
             "thickness": { "type": "number", "title": "Centre thickness (mm)", "exclusiveMinimum": 0 },
             "diameter": { "type": "number", "title": "Diameter (mm)", "exclusiveMinimum": 0 }
           }
@@ -162,6 +184,37 @@
             "apexAngleDeg": { "type": "number", "title": "Apex angle (deg)", "exclusiveMinimum": 0, "exclusiveMaximum": 180 },
             "sideLength": { "type": "number", "title": "Entrance / exit face length (mm)", "exclusiveMinimum": 0 },
             "height": { "type": "number", "title": "Height y (mm)", "exclusiveMinimum": 0 }
+          } },
+        "dish": { "type": "object", "title": "Curved mirror", "description": "Thin curved surface, vertex at the object origin. Focal length R/2. A negative radius focuses light that travels along +z.",
+          "properties": { "radius": { "type": "number", "title": "Radius of curvature (mm)" }, "conic": { "type": "number", "title": "Conic constant k (−1 = parabola)" },
+            "diameter": { "type": "number", "title": "Diameter (mm)", "exclusiveMinimum": 0 }, "holeDiameter": { "type": "number", "title": "Centre hole diameter (mm)", "minimum": 0 } } },
+        "cpc": { "type": "object", "title": "Compound parabolic concentrator", "description": "Entrance at the object origin, exit towards +z. Hollow walls need a mirror property; a filled CPC needs a material and guides light by total internal reflection.",
+          "properties": {
+            "shape": { "type": "string", "title": "Shape", "enum": ["round", "square", "trough"], "description": "square: two crossed troughs." },
+            "acceptanceHalfAngleDeg": { "type": "number", "title": "Acceptance half-angle (deg)", "exclusiveMinimum": 0, "exclusiveMaximum": 90, "description": "Full-length concentration: 1/sin² (round, square) or 1/sin (trough)." },
+            "exitSize": { "type": "number", "title": "Exit diameter or width (mm)", "exclusiveMinimum": 0 },
+            "lengthFraction": { "type": "number", "title": "Length kept (1 = full, less = cut at the entrance)", "exclusiveMinimum": 0, "maximum": 1 },
+            "troughLength": { "type": "number", "title": "Trough length y (mm)", "exclusiveMinimum": 0 },
+            "filled": { "type": "boolean", "title": "Filled (solid dielectric)" }
+          } },
+        "fresnel": { "type": "object", "title": "Fresnel lens", "description": "Flat side at the object origin, grooves towards +z. Each groove is aimed at the focus.",
+          "properties": { "diameter": { "type": "number", "title": "Diameter (mm)", "exclusiveMinimum": 0 }, "focalLength": { "type": "number", "title": "Focal length from the grooves (mm)", "exclusiveMinimum": 0 }, "pitch": { "type": "number", "title": "Groove width (mm)", "exclusiveMinimum": 0 }, "baseThickness": { "type": "number", "title": "Thickness without grooves (mm)", "exclusiveMinimum": 0 }, "designWavelengthNm": { "type": "number", "title": "Design wavelength (nm)", "exclusiveMinimum": 0 } } },
+        "revolved": { "type": "object", "title": "Turned shape", "description": "Any profile turned about the object's z axis. Each straight piece is one surface: segment 1, segment 2, …",
+          "properties": {
+            "profile": { "type": "array", "title": "Profile points [z, r] (mm)", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }, "minItems": 2 },
+            "solid": { "type": "boolean", "title": "Solid (off: thin reflecting surface)" }
+          } },
+        "mesh": { "type": "object", "title": "Imported CAD part", "description": "Choose the file in the Surfaces box. Straight triangles only approximate curved optics: export fine, or use the exact lens shapes for imaging.",
+          "properties": {
+            "meshId": { "type": "string", "title": "CAD data", "readOnly": true },
+            "scale": { "type": "number", "title": "Scale to mm (25.4 for inches, 1000 for metres)", "exclusiveMinimum": 0 },
+            "edgeAngleDeg": { "type": "number", "title": "New surface at edges sharper than (deg)", "exclusiveMinimum": 0, "maximum": 180, "description": "Changing this renumbers the surfaces." },
+            "smooth": { "type": "boolean", "title": "Smooth curved surfaces" }
+          } },
+        "array": { "type": "object", "title": "Copies in a grid", "description": "Across the object's own x and y, centred on its position. Reports add the copies together.",
+          "properties": {
+            "counts": { "type": "array", "title": "Number in x, y", "items": { "type": "integer", "minimum": 1 }, "minItems": 2, "maxItems": 2 },
+            "spacing": { "type": "array", "title": "Spacing in x, y (mm)", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
           } },
         "plate": { "type": "object", "title": "Plate", "description": "Thin surface in the object's x–y plane (no volume): mirror, stop, coating or detector.",
           "properties": {
@@ -183,7 +236,7 @@
       "properties": {
         "id": { "type": "string", "title": "ID", "x-fullmeta-generated": true },
         "name": { "type": "string", "title": "Name", "default": "Source" },
-        "kind": { "type": "string", "title": "Kind", "enum": ["grid", "point"], "readOnly": true },
+        "kind": { "type": "string", "title": "Kind", "enum": ["grid", "point", "area"], "readOnly": true },
         "position": { "$ref": "#/$defs/vector3", "title": "Position x, y, z (mm)", "default": [0, 0, -20] },
         "direction": { "$ref": "#/$defs/vector3", "title": "Direction x, y, z", "default": [0, 0, 1] },
         "powerW": { "type": "number", "title": "Power (W)", "default": 1, "minimum": 0 },
@@ -207,6 +260,14 @@
             "divergenceHalfAngleDeg": { "type": "number", "title": "Divergence half-angle (deg)", "minimum": 0, "maximum": 90,
               "description": "0 = perfectly collimated. The sun's disc: 0.267°." }
           } },
+        "area": { "type": "object", "title": "Glowing surface", "description": "Emits from a flat area, equally bright in every direction inside the cone.",
+          "properties": {
+            "shape": { "type": "string", "title": "Shape", "enum": ["circle", "rectangle"] },
+            "diameter": { "type": "number", "title": "Diameter (mm)", "minimum": 0 },
+            "width": { "type": "number", "title": "Width (mm)", "minimum": 0 },
+            "height": { "type": "number", "title": "Height (mm)", "minimum": 0 },
+            "coneHalfAngleDeg": { "type": "number", "title": "Cone half-angle (deg)", "minimum": 0, "maximum": 90, "description": "90 = Lambertian, like an LED chip or a glowing panel." }
+          } },
         "point": { "type": "object", "title": "Point source",
           "properties": {
             "coneHalfAngleDeg": { "type": "number", "title": "Cone half-angle (deg)", "minimum": 0, "maximum": 180, "description": "180 = isotropic." },
@@ -217,19 +278,26 @@
     "analysis": {
       "type": "object",
       "title": "Analysis",
-      "required": ["id", "name", "kind", "object", "face", "pixels"],
+      "required": ["id", "name", "kind"],
       "properties": {
         "id": { "type": "string", "title": "ID", "x-fullmeta-generated": true },
         "name": { "type": "string", "title": "Name", "default": "Irradiance" },
-        "kind": { "type": "string", "title": "Kind", "enum": ["irradiance"], "default": "irradiance" },
+        "kind": { "type": "string", "title": "Kind", "enum": ["irradiance", "intensity"], "default": "irradiance", "readOnly": true,
+          "description": "irradiance: W/mm² on a face. intensity: W/sr of the light that leaves the system, by direction." },
         "object": { "type": "string", "title": "Object", "default": "",
           "x-fullmeta-modelReference": { "scope": "model", "targetPath": ["model", "objects"], "targetProperty": "id", "targetLabel": "object" } },
-        "face": { "type": "string", "title": "Face", "enum": ["front", "back", "edge", "side", "left", "right", "top", "bottom", "surface", "entrance", "exit", "base"], "default": "front" },
+        "face": { "type": "string", "title": "Surface", "default": "front", "description": "Surface name, for example front, exit or face 3. The box above lists the surfaces of the chosen object." },
         "pixels": { "type": "array", "title": "Pixels nx, ny", "items": { "type": "integer", "minimum": 1, "maximum": 1000 }, "minItems": 2, "maxItems": 2, "default": [64, 64] },
         "display": { "type": "string", "title": "Show as", "enum": ["power", "color"], "default": "power",
           "description": "power: false-colour irradiance. color: true colour of the light (CIE 1931 → sRGB)." },
         "sizeMm": { "type": "array", "title": "Map size w, h (mm)", "items": { "type": "number" }, "minItems": 2, "maxItems": 2,
-          "description": "Optional; default: the whole face. Counts every ray that meets the face, from either side." }
+          "description": "Optional; default: the whole face. Counts every ray that meets the face, from either side." },
+        "intensity": { "type": "object", "title": "Far field",
+          "properties": {
+            "axis": { "$ref": "#/$defs/vector3", "title": "Axis x, y, z", "description": "Polar angle 0 points this way." },
+            "thetaMaxDeg": { "type": "number", "title": "Largest polar angle (deg)", "exclusiveMinimum": 0, "maximum": 180 },
+            "bins": { "type": "array", "title": "Bins: polar, azimuth", "items": { "type": "integer", "minimum": 1, "maximum": 1800 }, "minItems": 2, "maxItems": 2 }
+          } }
       }
     },
     "settings": {
@@ -243,6 +311,9 @@
         "fluxThreshold": { "type": "number", "title": "Flux threshold (fraction of starting flux)", "default": 0.0001, "minimum": 0 },
         "maxIntersections": { "type": "integer", "title": "Max intersections per ray", "default": 200, "minimum": 1 },
         "randomSeed": { "type": "integer", "title": "Random seed", "default": 1 },
+        "targetErrorPercent": { "type": "number", "title": "Accuracy wanted (% standard error, 0 = one pass)", "default": 0, "minimum": 0, "maximum": 100,
+          "description": "A full trace repeats with new random rays until the total of every map and far field is at least this accurate. Needs random sampling." },
+        "maxRounds": { "type": "integer", "title": "Most passes for that accuracy", "default": 100, "minimum": 1, "maximum": 10000 },
         "displayRays": { "type": "integer", "title": "Rays drawn per source and wavelength", "default": 100, "minimum": 0 },
         "previewRayCap": { "type": "integer", "title": "Live preview: rays per source and wavelength", "default": 2000, "minimum": 1 }
       }
@@ -272,15 +343,20 @@
         "entries": [{ "catalog": "spectralLines" }, { "separator": true }, { "action": "add-wavelength", "label": "Add custom wavelength" }] },
       { "when": { "path": ["model", "surfaceProperties"], "scope": "collection" },
         "entries": [{ "action": "add-prop-fresnel", "label": "Add uncoated (Fresnel)" }, { "action": "add-prop-mirror", "label": "Add mirror" },
-          { "action": "add-prop-absorber", "label": "Add absorber" }, { "action": "add-prop-table", "label": "Add coating (A/R/T table)" }] },
+          { "action": "add-prop-slope", "label": "Add mirror with slope error" }, { "action": "add-prop-absorber", "label": "Add absorber" },
+          { "action": "add-prop-white", "label": "Add white diffuser" }, { "action": "add-prop-abg", "label": "Add polished surface with ABg scatter" }, { "separator": true },
+          { "action": "add-prop-table", "label": "Add coating (fixed A, R, T)" }, { "action": "add-prop-coating", "label": "Add measured coating (R, T by wavelength and angle)" }] },
       { "when": { "path": ["model", "objects"], "scope": "collection" },
         "entries": [{ "action": "add-lens", "label": "Add Lens" }, { "action": "add-block", "label": "Add Block" },
           { "action": "add-cylinder", "label": "Add Cylinder" }, { "action": "add-sphere", "label": "Add Sphere" },
-          { "action": "add-prism", "label": "Add Prism" }, { "action": "add-plate", "label": "Add Plate (mirror / detector / stop)" }] },
+          { "action": "add-prism", "label": "Add Prism" }, { "action": "add-plate", "label": "Add Plate (mirror / detector / stop)" }, { "separator": true },
+          { "action": "add-cpc", "label": "Add CPC, hollow (mirror walls)" }, { "action": "add-cpc-solid", "label": "Add CPC, solid (glass or plastic)" },
+          { "action": "add-fresnel", "label": "Add Fresnel lens" }, { "action": "add-asphere", "label": "Add aspheric lens" }, { "action": "add-dish", "label": "Add curved mirror" },
+          { "action": "add-revolved", "label": "Add turned shape (your own profile)" }, { "separator": true }, { "action": "add-mesh", "label": "Import CAD part (STL, OBJ)…" }] },
       { "when": { "path": ["model", "sources"], "scope": "collection" },
-        "entries": [{ "action": "add-sun-source", "label": "Add sunlight (5778 K blackbody, ±0.27°)" }, { "action": "add-grid-source", "label": "Add collimated beam" }, { "action": "add-point-source", "label": "Add point source" }] },
+        "entries": [{ "action": "add-sun-source", "label": "Add sunlight (5778 K blackbody, ±0.27°)" }, { "action": "add-grid-source", "label": "Add collimated beam" }, { "action": "add-point-source", "label": "Add point source" }, { "action": "add-area-source", "label": "Add glowing surface (LED, panel)" }] },
       { "when": { "path": ["model", "analyses"], "scope": "collection" },
-        "entries": [{ "action": "add-irradiance", "label": "Add irradiance map" }] }
+        "entries": [{ "action": "add-irradiance", "label": "Add irradiance map (light on a surface)" }, { "action": "add-intensity", "label": "Add far field (light by direction)" }] }
     ],
     "insertions": [
       { "action": "duplicate-item", "destination": { "from": "itemArrayPath", "kind": "array" }, "afterIndex": "target",
@@ -303,6 +379,40 @@
       { "action": "add-prop-table", "destination": { "from": "arrayPath", "kind": "array" }, "when": { "path": ["model", "surfaceProperties"], "scope": "collection" },
         "template": { "id": { "$generate": "id", "base": "coating" }, "name": "Coating", "kind": "table", "absorptance": 0, "reflectance": 0.5, "transmittance": 0.5 } },
 
+      { "action": "add-prop-slope", "destination": { "from": "arrayPath", "kind": "array" }, "when": { "path": ["model", "surfaceProperties"], "scope": "collection" },
+        "template": { "id": { "$generate": "id", "base": "mirror" }, "name": "Mirror with slope error", "kind": "mirror", "reflectance": 0.94, "scatter": { "model": "gaussian", "sigmaDeg": 0.2 } } },
+      { "action": "add-prop-white", "destination": { "from": "arrayPath", "kind": "array" }, "when": { "path": ["model", "surfaceProperties"], "scope": "collection" },
+        "template": { "id": { "$generate": "id", "base": "white" }, "name": "White diffuser", "kind": "mirror", "reflectance": 0.95, "scatter": { "model": "lambertian" } } },
+      { "action": "add-prop-abg", "destination": { "from": "arrayPath", "kind": "array" }, "when": { "path": ["model", "surfaceProperties"], "scope": "collection" },
+        "template": { "id": { "$generate": "id", "base": "polished" }, "name": "Polished surface with scatter", "kind": "fresnel", "scatter": { "model": "abg", "A": 0.0002, "B": 0.0001, "g": 2 } } },
+      { "action": "add-prop-coating", "destination": { "from": "arrayPath", "kind": "array" }, "when": { "path": ["model", "surfaceProperties"], "scope": "collection" },
+        "template": { "id": { "$generate": "id", "base": "measured" }, "name": "Measured coating", "kind": "coating", "coating": { "points": [[400, 0, 0.02, 0.97], [700, 0, 0.01, 0.98], [400, 60, 0.09, 0.9], [700, 60, 0.08, 0.91]] } } },
+      { "action": "add-cpc", "destination": { "from": "arrayPath", "kind": "array" }, "when": { "path": ["model", "objects"], "scope": "collection" },
+        "template": { "id": { "$generate": "id", "base": "cpc" }, "name": { "$generate": "name", "base": "CPC" }, "kind": "cpc",
+          "position": [0, 0, 0], "rotationDeg": [0, 0, 0], "surfaceProperty": "", "cpc": { "shape": "round", "acceptanceHalfAngleDeg": 30, "exitSize": 10, "lengthFraction": 1, "troughLength": 50, "filled": false }, "array": { "counts": [1, 1], "spacing": [0, 0] } } },
+      { "action": "add-cpc-solid", "destination": { "from": "arrayPath", "kind": "array" }, "when": { "path": ["model", "objects"], "scope": "collection" },
+        "template": { "id": { "$generate": "id", "base": "cpc" }, "name": { "$generate": "name", "base": "Solid CPC" }, "kind": "cpc",
+          "position": [0, 0, 0], "rotationDeg": [0, 0, 0], "material": "", "surfaceProperty": "", "cpc": { "shape": "round", "acceptanceHalfAngleDeg": 30, "exitSize": 10, "lengthFraction": 1, "troughLength": 50, "filled": true }, "array": { "counts": [1, 1], "spacing": [0, 0] } } },
+      { "action": "add-fresnel", "destination": { "from": "arrayPath", "kind": "array" }, "when": { "path": ["model", "objects"], "scope": "collection" },
+        "template": { "id": { "$generate": "id", "base": "fresnel" }, "name": { "$generate": "name", "base": "Fresnel lens" }, "kind": "fresnel",
+          "position": [0, 0, 0], "rotationDeg": [0, 0, 0], "material": "", "surfaceProperty": "", "fresnel": { "diameter": 50, "focalLength": 60, "pitch": 0.5, "baseThickness": 2, "designWavelengthNm": 550 }, "array": { "counts": [1, 1], "spacing": [0, 0] } } },
+      { "action": "add-asphere", "destination": { "from": "arrayPath", "kind": "array" }, "when": { "path": ["model", "objects"], "scope": "collection" },
+        "template": { "id": { "$generate": "id", "base": "asphere" }, "name": { "$generate": "name", "base": "Aspheric lens" }, "kind": "lens",
+          "position": [0, 0, 0], "rotationDeg": [0, 0, 0], "material": "", "surfaceProperty": "", "lens": { "radius1": 30, "conic1": -0.6, "radius2": 0, "conic2": 0, "asphere1": [0, 0], "asphere2": [0, 0], "thickness": 8, "diameter": 25 } } },
+      { "action": "add-dish", "destination": { "from": "arrayPath", "kind": "array" }, "when": { "path": ["model", "objects"], "scope": "collection" },
+        "template": { "id": { "$generate": "id", "base": "dish" }, "name": { "$generate": "name", "base": "Curved mirror" }, "kind": "dish",
+          "position": [0, 0, 0], "rotationDeg": [0, 0, 0], "surfaceProperty": "", "dish": { "radius": -100, "conic": -1, "diameter": 60, "holeDiameter": 0 } } },
+      { "action": "add-revolved", "destination": { "from": "arrayPath", "kind": "array" }, "when": { "path": ["model", "objects"], "scope": "collection" },
+        "template": { "id": { "$generate": "id", "base": "turned" }, "name": { "$generate": "name", "base": "Turned shape" }, "kind": "revolved",
+          "position": [0, 0, 0], "rotationDeg": [0, 0, 0], "material": "", "surfaceProperty": "", "revolved": { "profile": [[0, 10], [15, 5], [20, 5]], "solid": true } } },
+      { "action": "add-mesh", "destination": { "from": "arrayPath", "kind": "array" }, "when": { "path": ["model", "objects"], "scope": "collection" },
+        "template": { "id": { "$generate": "id", "base": "part" }, "name": { "$generate": "name", "base": "CAD part" }, "kind": "mesh",
+          "position": [0, 0, 0], "rotationDeg": [0, 0, 0], "material": "", "surfaceProperty": "", "mesh": { "meshId": "", "scale": 1, "edgeAngleDeg": 20, "smooth": true } } },
+      { "action": "add-area-source", "destination": { "from": "arrayPath", "kind": "array" }, "when": { "path": ["model", "sources"], "scope": "collection" },
+        "template": { "id": { "$generate": "id", "base": "area" }, "name": { "$generate": "name", "base": "Glowing surface" }, "kind": "area",
+          "position": [0, 0, -20], "direction": [0, 0, 1], "powerW": 1, "rayCount": 20000,
+          "spectrum": { "kind": "wavelengths", "temperatureK": 5778, "minNm": 380, "maxNm": 780 },
+          "area": { "shape": "circle", "diameter": 2, "width": 2, "height": 2, "coneHalfAngleDeg": 90 } } },
       { "action": "add-lens", "destination": { "from": "arrayPath", "kind": "array" }, "when": { "path": ["model", "objects"], "scope": "collection" },
         "template": { "id": { "$generate": "id", "base": "lens" }, "name": { "$generate": "name", "base": "Lens" }, "kind": "lens",
           "position": [0, 0, 0], "rotationDeg": [0, 0, 0], "material": "", "surfaceProperty": "",
@@ -341,7 +451,10 @@
           "point": { "coneHalfAngleDeg": 10, "sampling": "random" } } },
       { "action": "add-irradiance", "destination": { "from": "arrayPath", "kind": "array" }, "when": { "path": ["model", "analyses"], "scope": "collection" },
         "template": { "id": { "$generate": "id", "base": "irradiance" }, "name": { "$generate": "name", "base": "Irradiance" }, "kind": "irradiance",
-          "object": "", "face": "front", "pixels": [64, 64] } }
+          "object": "", "face": "front", "pixels": [64, 64] } },
+      { "action": "add-intensity", "destination": { "from": "arrayPath", "kind": "array" }, "when": { "path": ["model", "analyses"], "scope": "collection" },
+        "template": { "id": { "$generate": "id", "base": "farfield" }, "name": { "$generate": "name", "base": "Far field" }, "kind": "intensity",
+          "intensity": { "axis": [0, 0, 1], "thetaMaxDeg": 90, "bins": [90, 36] } } }
     ]
   }
 }

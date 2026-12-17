@@ -3,6 +3,7 @@ import { LINES, abbeData, refractiveIndex } from "../js/materials.js";
 import { traceModel } from "../js/trace2d.js";
 import { runEditorChecks } from "./editor-checks.js";
 import { runChecks3d } from "./checks3d.js";
+import { runShapeChecks } from "./checks-shapes.js";
 
 const base = new URL("../", import.meta.url);
 const getJson = async path => {
@@ -51,6 +52,7 @@ export async function runChecks() {
 
   // 3D engine (Stage 2, phase 3a).
   try { await runChecks3d(check); } catch (error) { check("3D checks ran", false, { error: String(error?.stack || error) }); }
+  try { await runShapeChecks(check); } catch (error) { check("shape checks ran", false, { error: String(error?.stack || error) }); }
 
   // 4. Editor wiring (tree menus, insertions, dropdowns, schema validation).
   try { await runEditorChecks(check); } catch (error) { check("editor checks ran", false, { error: String(error?.stack || error) }); }

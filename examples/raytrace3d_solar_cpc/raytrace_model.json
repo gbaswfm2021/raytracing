@@ -1,0 +1,142 @@
+{
+  "application": "raytracing",
+  "modelFormat": "raytrace3d-model/1",
+  "x-fullmeta-schema": "../../applications/raytracing/raytracing3d.schema.json",
+  "metadata": {
+    "id": "raytrace3d_solar_cpc",
+    "name": "Solar cell with a hollow CPC",
+    "description": "Sunlight on a round compound parabolic concentrator: mirror walls (94 %), acceptance half-angle 20°, 10 mm cell. Full-length concentration 1/sin²(20°) = 8.5. Tilt the source (Direction) to see the light cut off beyond 20°."
+  },
+  "model": {
+    "materials": [
+      {
+        "id": "air",
+        "name": "Air (n = 1, glass-catalogue convention)",
+        "formula": "constant",
+        "n": 1.0
+      }
+    ],
+    "wavelengths": [
+      {
+        "id": "d",
+        "label": "d",
+        "lambdaNm": 587.5618,
+        "weight": 1
+      }
+    ],
+    "surfaceProperties": [
+      {
+        "id": "silver",
+        "name": "Silvered wall (94 %)",
+        "kind": "mirror",
+        "reflectance": 0.94
+      },
+      {
+        "id": "cell",
+        "name": "Solar cell (absorbs all)",
+        "kind": "absorber"
+      }
+    ],
+    "objects": [
+      {
+        "id": "cpc",
+        "name": "CPC",
+        "kind": "cpc",
+        "position": [
+          0,
+          0,
+          0
+        ],
+        "rotationDeg": [
+          0,
+          0,
+          0
+        ],
+        "surfaceProperty": "silver",
+        "cpc": {
+          "shape": "round",
+          "acceptanceHalfAngleDeg": 20,
+          "exitSize": 10,
+          "lengthFraction": 1,
+          "troughLength": 50,
+          "filled": false
+        }
+      },
+      {
+        "id": "cell",
+        "name": "Solar cell",
+        "kind": "plate",
+        "position": [
+          0,
+          0,
+          53.91
+        ],
+        "rotationDeg": [
+          0,
+          0,
+          0
+        ],
+        "surfaceProperty": "cell",
+        "plate": {
+          "shape": "circle",
+          "diameter": 10
+        }
+      }
+    ],
+    "sources": [
+      {
+        "id": "sun",
+        "name": "Sunlight",
+        "kind": "grid",
+        "position": [
+          0,
+          0,
+          -10
+        ],
+        "direction": [
+          0,
+          0,
+          1
+        ],
+        "powerW": 1,
+        "rayCount": 50000,
+        "spectrum": {
+          "kind": "blackbody",
+          "temperatureK": 5778,
+          "minNm": 350,
+          "maxNm": 1150
+        },
+        "grid": {
+          "shape": "circle",
+          "diameter": 29,
+          "sampling": "random",
+          "divergenceHalfAngleDeg": 0.267
+        }
+      }
+    ],
+    "analyses": [
+      {
+        "id": "cellmap",
+        "name": "Light on the cell",
+        "kind": "irradiance",
+        "object": "cell",
+        "face": "front",
+        "pixels": [
+          64,
+          64
+        ]
+      }
+    ],
+    "settings": {
+      "ambientMaterial": "air",
+      "rayHandling": "split",
+      "fluxThreshold": 0.0001,
+      "maxIntersections": 200,
+      "randomSeed": 1,
+      "displayRays": 80,
+      "previewRayCap": 2000,
+      "targetErrorPercent": 0,
+      "maxRounds": 100
+    }
+  }
+}

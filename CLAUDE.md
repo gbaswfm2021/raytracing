@@ -58,11 +58,13 @@ files.
 
 ## Rules / gotchas
 - Don't edit `platform/` or other applications: a reinstall replaces platform files, and they belong upstream.
-- Two **platform bugs** are worked around in `package.js`:
+- **Platform bugs** worked around in the app:
   1. `platform/ui/widgets/model-editor/schema-project-package.js:138` used an undefined `isRecord`, so every
      schema-only project crashed. Fixed in the Store platform 0.1.1.0; the workaround is harmless, keep it for older
      installs.
-  2. The generic package returns `uiProfileSchema: {}`, but `runtime.js` `treeUiSetting` reads
+  2. File → Save stays disabled after an item is added in the tree until Validate is pressed (Store platform 0.1.1.0); the
+     3D results panel therefore has its own Save project button.
+  3. The generic package returns `uiProfileSchema: {}`, but `runtime.js` `treeUiSetting` reads
      `.properties.behavior...`.
 - Write JSON as UTF-8 **without BOM** (PowerShell 5's `Set-Content -Encoding utf8` adds one).
 - Keep `js/trace2d.js` + `js/materials.js` and `solver/RayTrace2D.cs` in sync (same algorithm, same
@@ -73,6 +75,10 @@ files.
 - Kernel requests from outside the editor need headers `x-fullmeta-application: raytracing`,
   `x-fullmeta-model-schema` and `x-fullmeta-document` (URL-encoded workspace paths).
 - Open a project directly at `/platform/loader.html?model=projects%2F<folder>%2Fraytrace_model.json`.
+- The editor can call `renderPreview` before the project is loaded (`model` undefined): never decide anything about the
+  document then.
+- The settings form edits a copy of the selected item and writes the whole copy back. After changing the document from a
+  panel, select the tree item again (`edit()` in `js/app3d.js`), or the change is lost with the next form edit.
 - Module workers lose messages sent before their imports load: wait for the worker's `ready` message. Headless Edge's
   virtual clock doesn't wait for workers, so use `tests/open-main-thread.html` for screenshots. The editor loader drops
   unknown URL query parameters.
@@ -90,7 +96,10 @@ files.
    overlap warning, progress/Cancel, perf test.
    **Next (3b):** Lambertian/ABg scatter, surface sources, intensity plots, ray sorting, spot diagrams, STL import,
    polarisation.
-3. **Native engine:** move the compute-heavy tracing into a native binary following the Gerchberg-Saxton pattern.
+   **Parts 0 and 1 of `docs/stage3-professional-plan.md`: done** (absorption, standard errors, accuracy target, far field, ray
+   paths, saved results, CSV, guided start). **Parts 2 and 3: done** except STEP import and ray files
+   (shapes, CAD meshes, per-surface properties, scatter, coatings, area sources, arrays). Next: agree Part 4 or 5.
+3. **GPU / native engine:** see Part 4 of that plan (WebGPU first). Native: move the compute-heavy tracing into a native binary following the Gerchberg-Saxton pattern.
    Propose the design before coding.
 4. Workflow: propose schema and result-format changes before coding. After each stage, rebuild, run the CLI on the
    examples, check the kernel route, check in the browser, and update the README.
